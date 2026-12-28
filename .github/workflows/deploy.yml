@@ -4,14 +4,14 @@ name: Deploy
 # through Workload Identity Federation, which only accepts mnfst/* on refs/heads/main.
 # Order mirrors the old Railway preDeployCommand: migrate once (manifest-migrate job, direct
 # connection, advisory lock in migrate.js), then roll out. The service keeps its own config
-# (env, secrets, scaling, ingress); this workflow only swaps the image.
+# (env, secrets, scaling, ingress); this workflow swaps the image and pins the three Stripe
+# variables (see the Deploy step).
+# Manual only: run it from Actions → Deploy → Run workflow.
 permissions:
   contents: read
   id-token: write
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: projects/276338280193/locations/global/workloadIdentityPools/github/providers/mnfst-github
@@ -52,5 +54,11 @@ jobs:
           gcloud run jobs update manifest-migrate --image "$IMAGE" --region "$REGION" --project "$PROJECT_ID" --quiet
           gcloud run jobs execute manifest-migrate --region "$REGION" --project "$PROJECT_ID" --wait
 
+      # Billing runs on the Buddyweb Stripe account since 2026-11-30. These flags point
+      # the service at that account's key, webhook secret and Pro price, so merging the
+      # switch PR is the switch. Both secrets are readable by manifest-runtime.
       - name: Deploy
-        run: gcloud run deploy manifest --image "$IMAGE" --region "$REGION" --project "$PROJECT_ID" --quiet
+        run: |
+          gcloud run deploy manifest --image "$IMAGE" --region "$REGION" --project "$PROJECT_ID" --quiet \
+            --update-secrets "STRIPE_SECRET_KEY=manifest-stripe-secret-key-buddyweb:latest,STRIPE_WEBHOOK_SECRET=manifest-stripe-webhook-secret-buddyweb:latest" \
+            --update-env-vars "STRIPE_PRO_PRICE_ID=price_1UeyehGkUFLh6NpIEjVJxwzv"

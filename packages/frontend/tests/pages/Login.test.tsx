@@ -34,8 +34,10 @@ vi.mock('../../src/services/toast-store.js', () => ({
 }));
 
 const mockCheckSocialProviders = vi.fn().mockResolvedValue([]);
+const mockCheckSignupsEnabled = vi.fn().mockResolvedValue(true);
 vi.mock('../../src/services/setup-status.js', () => ({
   checkSocialProviders: (...args: unknown[]) => mockCheckSocialProviders(...args),
+  checkSignupsEnabled: (...args: unknown[]) => mockCheckSignupsEnabled(...args),
 }));
 
 import Login from '../../src/pages/Login';
@@ -48,6 +50,7 @@ describe('Login', () => {
     mockLocationSearch = '';
     mockSignInEmail.mockResolvedValue({});
     mockCheckSocialProviders.mockResolvedValue([]);
+    mockCheckSignupsEnabled.mockResolvedValue(true);
     localStorage.clear();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
   });
@@ -71,7 +74,8 @@ describe('Login', () => {
   it('dev-only button signs in with the seed admin credentials', async () => {
     mockSignInEmail.mockResolvedValue({ error: null });
     render(() => <Login />);
-    fireEvent.click(screen.getByRole('button', { name: /sign in as dev/i }));
+    // The dev button is a lazy module, so it appears after a tick.
+    fireEvent.click(await screen.findByRole('button', { name: /sign in as dev/i }));
     await vi.waitFor(() => {
       expect(mockSignInEmail).toHaveBeenCalledWith({
         email: 'admin@manifest.build',
@@ -81,18 +85,60 @@ describe('Login', () => {
     expect(getLastAuthMethod()).toBe('email');
   });
 
+  it('dev-only button goes where the email form would, keeping the redirect target', async () => {
+    const locationSpy = vi.spyOn(window, 'location', 'get').mockReturnValue({
+      ...window.location,
+      href: '',
+    });
+    const hrefSetter = vi.fn();
+    Object.defineProperty(window.location, 'href', { set: hrefSetter, configurable: true });
+    mockSearchParams = { redirect: '/keys/demo-agent' };
+    mockSignInEmail.mockResolvedValue({ error: null });
+    render(() => <Login />);
+    fireEvent.click(await screen.findByRole('button', { name: /sign in as dev/i }));
+    await vi.waitFor(() => expect(hrefSetter).toHaveBeenCalledWith('/keys/demo-agent'));
+    locationSpy.mockRestore();
+  });
+
+  it('dev-only button falls back to a generic sentence', async () => {
+    mockSignInEmail.mockResolvedValue({ error: { message: 'Invalid password' } });
+    const { container } = render(() => <Login />);
+    fireEvent.click(await screen.findByRole('button', { name: /sign in as dev/i }));
+    await vi.waitFor(() => expect(container.textContent).toContain('Invalid password'));
+  });
+
   it('dev-only button surfaces an error when sign-in fails', async () => {
     mockSignInEmail.mockResolvedValue({ error: {} });
     const { container } = render(() => <Login />);
-    fireEvent.click(screen.getByRole('button', { name: /sign in as dev/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /sign in as dev/i }));
     await vi.waitFor(() => {
       expect(container.textContent).toContain('Dev sign-in failed');
     });
+    // The page is usable again: the busy state ends with the error.
+    expect(
+      (screen.getByRole('button', { name: /sign in as dev/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 
   it('has link to register', () => {
     render(() => <Login />);
     expect(screen.getByText('Sign up')).toBeDefined();
+  });
+
+  it('hides the register link when sign-ups are closed', async () => {
+    mockCheckSignupsEnabled.mockResolvedValue(false);
+    render(() => <Login />);
+    await vi.waitFor(() => {
+      expect(screen.queryByText('Sign up')).toBeNull();
+    });
+  });
+
+  it('explains a social sign-up refused because sign-ups are closed', async () => {
+    mockSearchParams = { error: 'SIGNUPS_DISABLED' };
+    const { container } = render(() => <Login />);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Sign-ups are closed on this Manifest instance');
+    });
   });
 
   it('preserves the query string on the register link', () => {

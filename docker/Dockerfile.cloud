@@ -12,7 +12,7 @@
 # pinned by digest.
 
 # Stage 1: Install all dependencies (including dev deps) for the build.
-FROM node:24-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS deps
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS deps
 WORKDIR /app
 COPY package.json package-lock.json turbo.json ./
 COPY packages/shared/package.json packages/shared/
@@ -37,8 +37,9 @@ RUN npx turbo build --filter=manifest-backend --filter=manifest-frontend --filte
 # platform-specific binaries that vite/rollup/esbuild ship as
 # optionalDependencies; without it, npm hoists @esbuild/linux-x64 (a Go
 # binary) into node_modules even though `--omit=dev` strips its parent,
-# and CVE scanners then flag the embedded Go stdlib.
-FROM node:24-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS prod-deps
+# and CVE scanners then flag the embedded Go stdlib. `-w` leaves out what only
+# the dashboard needs: Vite already bundled it.
+FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS prod-deps
 WORKDIR /app
 RUN mkdir -p /app/request-recordings
 COPY package.json package-lock.json ./
@@ -46,7 +47,8 @@ COPY packages/shared/package.json packages/shared/
 COPY packages/frontend/package.json packages/frontend/
 COPY packages/backend/package.json packages/backend/
 RUN \
-    npm ci --omit=dev --omit=optional --ignore-scripts \
+    npm ci -w packages/backend -w packages/shared \
+           --omit=dev --omit=optional --ignore-scripts \
            --prefer-offline --no-audit --no-fund --loglevel=error && \
     mkdir -p packages/backend/node_modules && \
     rm -rf node_modules/typescript node_modules/@types \
@@ -65,18 +67,18 @@ RUN \
 
 # Stage 4: Distroless runtime. Runs as the built-in `nonroot` user (UID
 # 65532) by default. No shell, no apk/apt, minimal CVE surface.
-FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:78f07ef1b5ea71ad7c055df15d0dd8997f2d288f9158623c4d4ae3d765b7d50d AS runtime
+FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:5fdb66b60fd1637afb585b529db7d4a3c58df77d6deecae93e6fb918844497fe AS runtime
 WORKDIR /app
 
 LABEL org.opencontainers.image.title="Manifest" \
-      org.opencontainers.image.description="Open-source AI model router. Plug your agents into any provider and send each query to the right model." \
+      org.opencontainers.image.description="Open-source LLM gateway for AI agents and apps. Connect your providers to one OpenAI-compatible endpoint." \
       org.opencontainers.image.url="https://manifest.build" \
       org.opencontainers.image.documentation="https://manifest.build/llm-gateway/docs/introduction/" \
       org.opencontainers.image.source="https://github.com/mnfst/llm-gateway" \
       org.opencontainers.image.vendor="MNFST Inc." \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="gcr.io/distroless/nodejs24-debian13:nonroot" \
-      org.opencontainers.image.base.digest="sha256:78f07ef1b5ea71ad7c055df15d0dd8997f2d288f9158623c4d4ae3d765b7d50d"
+      org.opencontainers.image.base.digest="sha256:5fdb66b60fd1637afb585b529db7d4a3c58df77d6deecae93e6fb918844497fe"
 
 ENV NODE_ENV=production
 ENV BIND_ADDRESS=0.0.0.0
@@ -105,8 +107,10 @@ EXPOSE 8080
 # the healthcheck follows whatever port the backend is actually using —
 # the default is 3001 to match the backend's own fallback, which keeps
 # legacy installs (no PORT env) working without a compose-file update.
+# `http.get`, not `fetch`: loading fetch doubles the CPU of a check that runs
+# every 30 seconds.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-  CMD ["node", "-e", "const p=process.env.PORT||'3001';fetch(`http://127.0.0.1:${p}/api/v1/health`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["node", "-e", "const p=process.env.PORT||'3001';require('http').get(`http://127.0.0.1:${p}/api/v1/health`,r=>process.exit(r.statusCode>=200&&r.statusCode<300?0:1)).on('error',()=>process.exit(1))"]
 
 # The distroless image's ENTRYPOINT is already ["/nodejs/bin/node"],
 # so CMD only needs the script path.

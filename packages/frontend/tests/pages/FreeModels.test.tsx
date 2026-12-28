@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@solidjs/testing-library';
 
@@ -168,7 +169,7 @@ describe('FreeModels', () => {
       const connectBtn = screen.getByText('Connect Cohere');
       expect(connectBtn.tagName).toBe('A');
       const href = connectBtn.getAttribute('href')!;
-      expect(href).toContain('/harnesses/test-agent/routing?');
+      expect(href).toContain('/keys/test-agent/routing?');
       expect(href).toContain('provider=custom');
       expect(href).toContain('name=Cohere');
       expect(href).toContain('command-a-03-2025');

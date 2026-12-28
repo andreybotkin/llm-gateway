@@ -25,12 +25,14 @@ import { customProviderColor, formatPerRequestCost } from '../services/formatter
 import { inferProviderFromModel, pricePerM, resolveProviderId } from '../services/routing-utils.js';
 import { providerIcon, customProviderLogo } from './ProviderIcon.js';
 import { toast } from '../services/toast-store.js';
+import { modelNameTitle } from '../services/model-name-title.js';
 import ModelCapabilityBadges, {
   CAPABILITY_ICONS,
   CAPABILITY_LABELS,
   ModelModalityBadges,
 } from './ModelCapabilityBadges.js';
 import VirtualList from './VirtualList.js';
+import ModelDeprecationTag from './ModelDeprecationTag.jsx';
 
 const PICKER_NARROW_QUERY = '(max-width: 640px)';
 const PICKER_GROUP_HEADER_HEIGHT = 32;
@@ -117,7 +119,18 @@ const ModelPickerModal: Component<Props> = (props) => {
   const hasApiKey = () =>
     (props.connectedProviders ?? []).some((p) => isUsable(p) && p.auth_type === 'api_key');
   const hasLocal = () =>
-    (props.connectedProviders ?? []).some((p) => isUsable(p) && p.auth_type === 'local');
+    (props.connectedProviders ?? []).some(
+      (p) =>
+        p.is_active &&
+        p.auth_type === 'local' &&
+        (isUsable(p) ||
+          // Saved local endpoints publish models without populating the discovery cache.
+          props.models.some(
+            (model) =>
+              model.auth_type === 'local' &&
+              model.provider.toLowerCase() === p.provider.toLowerCase(),
+          )),
+    );
   const hasVertexAdc = () =>
     (props.connectedProviders ?? []).some((p) => isUsable(p) && p.auth_type === 'vertex_adc');
   // Show the tab strip whenever the user has models in more than one auth
@@ -137,7 +150,8 @@ const ModelPickerModal: Component<Props> = (props) => {
     if (hasLocal() && !hasApiKey()) return 'local';
     return 'api_key';
   };
-  const [activeTab, setActiveTab] = createSignal<AuthType>(resolveInitialTab());
+  const [selectedTab, setActiveTab] = createSignal<AuthType>();
+  const activeTab = () => selectedTab() ?? resolveInitialTab();
   const [search, setSearch] = createSignal('');
   const [showFreeOnly, setShowFreeOnly] = createSignal(false);
   /** Required capabilities: only show models that have ALL of these. */
@@ -256,6 +270,7 @@ const ModelPickerModal: Component<Props> = (props) => {
     const providerIds = providerIdSet();
     const cpNames = customProviderNameMap();
     const tab = activeTab();
+    const tabbed = showTabs();
     const hasConnectedProviders = (props.connectedProviders ?? []).length > 0;
 
     const groupMap = new Map<string, { provId: string; name: string; models: ModalModel[] }>();
@@ -268,7 +283,7 @@ const ModelPickerModal: Component<Props> = (props) => {
       // from leaking into the API Keys tab and vice versa (e.g. when the
       // same provider is connected with both auth types and they have
       // different model access levels).
-      if (showTabs() && m.auth_type && m.auth_type !== tab) continue;
+      if (tabbed && m.auth_type && m.auth_type !== tab) continue;
       if (freeOnly && !isFreeModel(m)) continue;
       const required = requiredCapabilities();
       if (required.size > 0) {
@@ -781,12 +796,20 @@ const ModelPickerModal: Component<Props> = (props) => {
                       }
                     >
                       <span class="routing-modal__model-left">
-                        <span class="routing-modal__model-label">
+                        <span
+                          class="routing-modal__model-label"
+                          title={modelNameTitle(model.label, model.value, disabledReason())}
+                        >
                           {model.label}
                           <Show when={modelRole(model.value, item.provId, activeTab())}>
                             {(role) => <span class="routing-modal__role-tag">{role()}</span>}
                           </Show>
                         </span>
+                        <ModelDeprecationTag
+                          provider={item.provId}
+                          model={model.value}
+                          link={false}
+                        />
                       </span>
                       <span class="routing-modal__model-cell">
                         <span class="routing-modal__model-cell-label">Capabilities</span>

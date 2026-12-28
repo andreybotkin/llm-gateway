@@ -65,17 +65,26 @@ export class MessagesController {
       include_total: query.include_total,
       cache_total: query.cache_total,
       include_filter_options: query.include_filter_options,
+      count_only: query.count_only,
       exclude_playground: query.exclude_playground,
+      tagFilters: query.tag_filters,
     });
   }
 
   @Get('messages/filter-options')
   async getMessageFilterOptions(@Query() query: MessagesQueryDto, @TenantCtx() ctx: TenantContext) {
-    return this.messagesQuery.getMessageFilterOptions({
+    const params = {
       range: query.range,
       tenantId: ctx.tenantId,
       agent_name: query.agent_name,
-    });
+      tagFilters: query.tag_filters,
+    };
+    const [options, tags, tiers] = await Promise.all([
+      this.messagesQuery.getMessageFilterOptions(params),
+      this.messagesQuery.getTagFilterOptions(params),
+      this.messagesQuery.getTierFilterOptions(params),
+    ]);
+    return { ...options, tags, tiers };
   }
 
   @Get('messages/:id/details')

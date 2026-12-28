@@ -64,6 +64,22 @@ describe('provider-client-converters', () => {
       expect(result).toHaveProperty('reasoning_effort', 'high');
     });
 
+    it('should preserve reasoning_effort for Ollama Cloud but not local Ollama', () => {
+      const body = {
+        messages: [{ role: 'user', content: 'Hi' }],
+        thinking: { type: 'enabled' },
+        reasoning_effort: 'low',
+      };
+
+      const cloud = sanitizeOpenAiBody(body, 'ollama-cloud', 'beam');
+      expect(cloud).toHaveProperty('reasoning_effort', 'low');
+      expect(cloud).not.toHaveProperty('thinking');
+
+      const local = sanitizeOpenAiBody(body, 'ollama', 'qwen3');
+      expect(local).not.toHaveProperty('reasoning_effort');
+      expect(local).not.toHaveProperty('thinking');
+    });
+
     it('should preserve reasoning_effort for DeepSeek', () => {
       const result = sanitizeOpenAiBody(
         {
@@ -800,7 +816,7 @@ describe('provider-client-converters', () => {
       expect(result).not.toHaveProperty('max_completion_tokens');
     });
 
-    it('should not convert when max_completion_tokens already present', () => {
+    it('keeps max_completion_tokens and removes max_tokens when both are sent', () => {
       const body = {
         messages: [{ role: 'user', content: 'Hi' }],
         model: 'gpt-5.2',
@@ -811,7 +827,16 @@ describe('provider-client-converters', () => {
       const result = sanitizeOpenAiBody(body, 'openai', 'gpt-5.2');
 
       expect(result).toHaveProperty('max_completion_tokens', 2000);
-      expect(result).toHaveProperty('max_tokens', 1000);
+      expect(result).not.toHaveProperty('max_tokens');
+    });
+
+    it('removes max_tokens on Copilot when both caps are sent', () => {
+      const body = { messages: [], max_completion_tokens: 2000, max_tokens: 1000 };
+
+      const result = sanitizeOpenAiBody(body, 'copilot', 'copilot/gpt-6-sol');
+
+      expect(result).toHaveProperty('max_completion_tokens', 2000);
+      expect(result).not.toHaveProperty('max_tokens');
     });
 
     it('should not convert max_tokens for non-OpenAI providers', () => {
@@ -856,6 +881,78 @@ describe('provider-client-converters', () => {
       expect(result).toHaveProperty('max_completion_tokens', 2000);
       expect(result).toHaveProperty('temperature', 0.2);
       expect(result).not.toHaveProperty('max_tokens');
+    });
+
+    describe('nullEmptyToolCallContent', () => {
+      const toolCall = {
+        id: 'call_1',
+        type: 'function',
+        function: { name: 'get_weather', arguments: '{"city":"Lisbon"}' },
+      };
+      const sanitize = (message: Record<string, unknown>) => {
+        const sent = sanitizeOpenAiBody(
+          { messages: [{ role: 'user', content: 'Hi' }, message] },
+          'custom',
+          'global.openai.gpt-6.1-terra',
+          { nullEmptyToolCallContent: true },
+        );
+        return sent.messages as Record<string, unknown>[];
+      };
+
+      it('sends null content on an assistant tool-call turn with empty content', () => {
+        const messages = sanitize({ role: 'assistant', content: '', tool_calls: [toolCall] });
+
+        expect(messages[1].content).toBeNull();
+        expect(messages[1].tool_calls).toEqual([toolCall]);
+      });
+
+      it.each([
+        ['text next to tool calls', 'Checking.', [toolCall], 'assistant'],
+        ['a single space next to tool calls', ' ', [toolCall], 'assistant'],
+        ['null next to tool calls', null, [toolCall], 'assistant'],
+        ['empty content without tool_calls', '', undefined, 'assistant'],
+        ['empty content with an empty tool_calls array', '', [], 'assistant'],
+        ['empty content on a user message', '', undefined, 'user'],
+        ['empty content on a tool message', '', undefined, 'tool'],
+      ])('leaves %s unchanged', (_name, content, toolCalls, role) => {
+        const message: Record<string, unknown> = { role, content };
+        if (toolCalls) message.tool_calls = toolCalls;
+        if (role === 'tool') message.tool_call_id = 'call_1';
+
+        const messages = sanitize(message);
+
+        expect(messages[1].content).toBe(content);
+      });
+
+      it('leaves a missing content key next to tool calls unchanged', () => {
+        const messages = sanitize({ role: 'assistant', tool_calls: [toolCall] });
+
+        expect('content' in messages[1]).toBe(false);
+      });
+
+      it('keeps empty content on a tool-call turn without the option', () => {
+        const sent = sanitizeOpenAiBody(
+          {
+            messages: [
+              { role: 'user', content: 'Hi' },
+              { role: 'assistant', content: '', tool_calls: [toolCall] },
+            ],
+          },
+          'custom',
+          'global.openai.gpt-6.1-terra',
+          {},
+        );
+
+        expect((sent.messages as Record<string, unknown>[])[1].content).toBe('');
+      });
+
+      it("does not mutate the caller's messages", () => {
+        const assistant = { role: 'assistant', content: '', tool_calls: [toolCall] };
+
+        sanitize(assistant);
+
+        expect(assistant.content).toBe('');
+      });
     });
 
     /* ── max_tokens → max_completion_tokens: extended edge cases ── */
@@ -903,6 +1000,20 @@ describe('provider-client-converters', () => {
 
       expect(result).toHaveProperty('max_completion_tokens', 16384);
       expect(result).not.toHaveProperty('max_tokens');
+    });
+
+    it('should convert max_tokens for GPT-6 models on OpenAI and Copilot', () => {
+      for (const [endpoint, model] of [
+        ['openai', 'gpt-6-sol'],
+        ['openai', 'openai/gpt-6-luna'],
+        ['copilot', 'copilot/gpt-6-sol'],
+        ['openai', 'gpt-10-mini'],
+      ]) {
+        const result = sanitizeOpenAiBody({ messages: [], max_tokens: 4096 }, endpoint, model);
+
+        expect(result).toHaveProperty('max_completion_tokens', 4096);
+        expect(result).not.toHaveProperty('max_tokens');
+      }
     });
 
     it('should convert max_tokens for gpt-5-chat-latest model', () => {

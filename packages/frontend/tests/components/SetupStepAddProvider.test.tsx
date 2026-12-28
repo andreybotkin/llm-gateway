@@ -20,13 +20,12 @@ describe("SetupStepAddProvider", () => {
 
   it("renders heading", () => {
     render(() => <SetupStepAddProvider {...defaultProps} />);
-    expect(screen.getByText("Connect your harness to Manifest")).toBeDefined();
+    expect(screen.getByText("Connect your platform to Manifest")).toBeDefined();
   });
 
-  it("shows description with auto model", () => {
+  it("shows where to find the key configuration", () => {
     const { container } = render(() => <SetupStepAddProvider {...defaultProps} />);
-    expect(container.textContent).toContain("auto");
-    expect(container.textContent).toContain("Point your harness");
+    expect(container.textContent).toContain("Point your platform at the Manifest endpoint");
   });
 
   it("renders Agents and Toolkits segmented tabs", () => {
@@ -296,7 +295,7 @@ describe("SetupStepAddProvider", () => {
       render(() => (
         <SetupStepAddProvider {...defaultProps} platform="openclaw" />
       ));
-      expect(screen.getByText("Connect your OpenClaw harness to Manifest")).toBeDefined();
+      expect(screen.getByText("Connect OpenClaw to Manifest")).toBeDefined();
     });
 
     it("shows HermesSetup directly when platform is hermes", () => {
@@ -311,7 +310,7 @@ describe("SetupStepAddProvider", () => {
       render(() => (
         <SetupStepAddProvider {...defaultProps} platform="hermes" />
       ));
-      expect(screen.getByText("Connect your Hermes harness to Manifest")).toBeDefined();
+      expect(screen.getByText("Connect Hermes to Manifest")).toBeDefined();
     });
 
     it("shows NanobotSetup directly when platform is nanobot", () => {
@@ -328,7 +327,7 @@ describe("SetupStepAddProvider", () => {
       render(() => (
         <SetupStepAddProvider {...defaultProps} platform="nanobot" />
       ));
-      expect(screen.getByText("Connect your Nanobot harness to Manifest")).toBeDefined();
+      expect(screen.getByText("Connect Nanobot to Manifest")).toBeDefined();
     });
 
     it("shows CraftAgentSetup directly when platform is craft", () => {
@@ -345,7 +344,7 @@ describe("SetupStepAddProvider", () => {
       render(() => (
         <SetupStepAddProvider {...defaultProps} platform="craft" />
       ));
-      expect(screen.getByText("Connect your Craft harness to Manifest")).toBeDefined();
+      expect(screen.getByText("Connect Craft to Manifest")).toBeDefined();
     });
 
     it("shows n8n setup guidance with docs and credential values", () => {
@@ -507,14 +506,14 @@ describe("SetupStepAddProvider", () => {
       const { container } = render(() => (
         <SetupStepAddProvider {...defaultProps} platform="openclaw" />
       ));
-      expect(container.textContent).toContain("Connect your OpenClaw harness to Manifest");
+      expect(container.textContent).toContain("Connect OpenClaw to Manifest");
     });
 
     it("does not show description text in filtered mode", () => {
       const { container } = render(() => (
         <SetupStepAddProvider {...defaultProps} platform="openclaw" />
       ));
-      expect(container.textContent).not.toContain("Point your harness at the Manifest endpoint");
+      expect(container.textContent).not.toContain("Point your platform at the Manifest endpoint");
     });
   });
 });

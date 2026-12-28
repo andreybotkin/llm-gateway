@@ -136,6 +136,27 @@ describe('provider-params-spec', () => {
       expect(getProviderParamSpecs(catalog, 'openai', 'api_key', undefined)).toEqual([]);
     });
 
+    it('matches an entry by its wire id when no slug matches', () => {
+      const wired = [
+        ...catalog,
+        {
+          provider: 'moonshot',
+          authType: 'subscription' as const,
+          model: 'kimi-k3.1-pro',
+          wireId: 'k3.1-pro',
+          capabilities: ['text' as const],
+          params: catalog[0].params,
+        },
+      ];
+      expect(getProviderParamSpecs(wired, 'moonshot', 'subscription', 'k3.1-pro')).toHaveLength(
+        catalog[0].params.length,
+      );
+      expect(getProviderModelCapabilities(wired, 'moonshot', 'subscription', 'k3.1-pro')).toEqual([
+        'text',
+      ]);
+      expect(getProviderParamSpecs(wired, 'moonshot', 'api_key', 'k3.1-pro')).toEqual([]);
+    });
+
     it('is provider-case-insensitive and keeps nested model ids literal', () => {
       expect(
         getProviderParamSpecs(catalog, 'Anthropic', 'api_key', 'claude-sonnet-4-6'),
@@ -198,6 +219,48 @@ describe('provider-params-spec', () => {
           thinkingBudgetSpec,
         ),
       ).toBeLessThan(0);
+    });
+  });
+
+  describe('catalog lookup', () => {
+    const entry = (over: Partial<ProviderParamSpecCatalog[number]>) =>
+      ({
+        provider: 'openai',
+        authType: 'api_key',
+        model: 'm',
+        capabilities: ['text'],
+        params: [],
+        ...over,
+      }) as ProviderParamSpecCatalog[number];
+    const capabilities = (list: ProviderParamSpecCatalog, model: string, provider = 'openai') =>
+      getProviderModelCapabilities(list, provider, 'api_key', model);
+
+    it('prefers a slug over the wire id of an earlier entry', () => {
+      const list = [
+        entry({ model: 'a', wireId: 'b', capabilities: ['image'] }),
+        entry({ model: 'b', capabilities: ['tools'] }),
+      ];
+      expect(capabilities(list, 'b')).toEqual(['tools']);
+    });
+
+    it('keeps the first of two entries with the same slug or wire id', () => {
+      const list = [
+        entry({ wireId: 'w', capabilities: ['image'] }),
+        entry({ wireId: 'w', capabilities: ['tools'] }),
+      ];
+      expect(capabilities(list, 'm')).toEqual(['image']);
+      expect(capabilities(list, 'w')).toEqual(['image']);
+    });
+
+    it('matches provider aliases on both sides', () => {
+      const list = [entry({ provider: 'google', capabilities: ['audio'] })];
+      expect(capabilities(list, 'm', 'gemini')).toEqual(['audio']);
+    });
+
+    it('reads a refreshed catalog, not the index of the previous one', () => {
+      expect(capabilities([entry({ capabilities: ['image'] })], 'm')).toEqual(['image']);
+      expect(capabilities([entry({ capabilities: ['tools'] })], 'm')).toEqual(['tools']);
+      expect(capabilities([], 'm')).toBeNull();
     });
   });
 

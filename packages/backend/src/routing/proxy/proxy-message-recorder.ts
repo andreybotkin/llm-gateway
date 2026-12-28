@@ -323,6 +323,7 @@ function buildMessageRow(
     agent_name: ctx.agentName,
     // Informational attribution only — never filtered on (see IngestionContext).
     user_id: ctx.userId,
+    tags: ctx.tags ?? {},
     trace_id: null,
     input_tokens: 0,
     output_tokens: 0,
@@ -390,6 +391,8 @@ function buildRequestRow(
     agent_id: ctx.agentId,
     user_id: ctx.userId,
     agent_name: ctx.agentName,
+    // Written at ingress and final: persistRequest never lists it in orUpdate.
+    tags: ctx.tags ?? {},
     trace_id: attempt.trace_id ?? null,
     session_key: attempt.session_key ?? null,
     session_id: attempt.session_id ?? null,
@@ -443,6 +446,24 @@ function classifyRow(row: Partial<AgentMessage>): {
     provider: row.provider,
     errorMessage: row.error_message,
   });
+}
+
+function attemptDuration(attempt: ProviderAttemptRef): number {
+  return Math.max(0, (attempt.completedAtMs ?? Date.now()) - attempt.startedAtMs);
+}
+
+/** Outcome columns of a failed provider call that is finished below the proxy layer. */
+function failureColumns(status: number, errorBody: string, superseded: boolean) {
+  const richStatus = superseded ? 'fallback_error' : status === 429 ? 'rate_limited' : 'error';
+  const errorMessage = scrubSecrets(errorBody).trim().slice(0, 2000) || FAILED_WITHOUT_MESSAGE;
+  const errorCode = extractManifestErrorCode(errorMessage);
+  return {
+    status: normalizeStatus(richStatus),
+    error_message: errorMessage,
+    error_code: errorCode,
+    error_http_status: status,
+    ...classifyRow({ status: richStatus, error_http_status: status, error_code: errorCode }),
+  };
 }
 
 @Injectable()
@@ -634,7 +655,7 @@ export class ProxyMessageRecorder implements OnModuleDestroy {
       ? {
           ...row,
           ...attemptIdentity(attempt, attempt.attemptNumber),
-          duration_ms: Math.max(0, (attempt.completedAtMs ?? Date.now()) - attempt.startedAtMs),
+          duration_ms: attemptDuration(attempt),
         }
       : row;
     if (!attempt || !(await attempt.pendingWrite.catch(() => false))) {
@@ -705,6 +726,8 @@ export class ProxyMessageRecorder implements OnModuleDestroy {
         model: canonical.model,
         provider: canonical.provider,
         auth_type: start.authType ?? null,
+        routing_tier: start.direct ? 'direct' : undefined,
+        routing_reason: start.direct ? 'direct' : undefined,
         tenant_provider_id: start.tenantProviderId ?? null,
         // Stamped from the start so an attempt that never reaches a terminal
         // writer still names the connection it used.
@@ -726,13 +749,16 @@ export class ProxyMessageRecorder implements OnModuleDestroy {
       provider: opts.attemptStart?.provider ?? null,
       model: opts.attemptStart?.model ?? null,
       auth_type: opts.attemptStart?.authType ?? null,
+      routing_tier: opts.attemptStart?.direct ? 'direct' : undefined,
+      routing_reason: opts.attemptStart?.direct ? 'direct' : undefined,
       tenant_provider_id: opts.attemptStart?.tenantProviderId ?? null,
       provider_key_label: opts.attemptStart?.keyLabel ?? null,
       error_message: null,
       error_http_status: null,
     });
     await this.persistRequest(ctx, opts.requestId, row, true, undefined, opts.apiMode);
-    if (opts.attempt) await this.persistAttempt(row, opts.attempt);
+    // An attempt the provider already failed is not cancelled: see cancelPendingProviderAttempts.
+    if (opts.attempt && !opts.attempt.failure) await this.persistAttempt(row, opts.attempt);
     this.eventBus.emit(ctx.tenantId, 'message', ctx.userId);
   }
 
@@ -740,24 +766,28 @@ export class ProxyMessageRecorder implements OnModuleDestroy {
    * Cancel Provider Attempts the caller disconnected under. A disconnect in the
    * middle of the fallback chain throws out of the chain before its local
    * failure list reaches a terminal writer, so these rows would otherwise stay
-   * `pending` forever. Only rows still pending are touched: a terminal write
-   * that already landed keeps its real outcome. Updates run in parallel and a
-   * failed one never stops the rest.
+   * `pending` forever. An attempt the provider failed before the caller left
+   * (`attempt.failure`) is stored as that failure. Only rows still pending are
+   * touched: a terminal write that already landed keeps its real outcome.
+   * Updates run in parallel and a failed one never stops the rest.
    */
   async cancelPendingProviderAttempts(attempts: ProviderAttemptRef[]): Promise<void> {
     await Promise.all(
-      attempts.map(async (attempt) => {
+      attempts.map(async (attempt, index) => {
         if (!(await attempt.pendingWrite.catch(() => false))) return;
-        await this.messageRepo
-          .update(
-            { id: attempt.id, status: PENDING_STATUS },
-            {
+        const superseded = index < attempts.length - 1;
+        const outcome = attempt.failure
+          ? failureColumns(attempt.failure.status, attempt.failure.errorBody, superseded)
+          : {
               status: CANCELLED_STATUS,
               error_message: null,
               error_code: null,
               error_http_status: null,
-              duration_ms: Math.max(0, (attempt.completedAtMs ?? Date.now()) - attempt.startedAtMs),
-            },
+            };
+        await this.messageRepo
+          .update(
+            { id: attempt.id, status: PENDING_STATUS },
+            { ...outcome, duration_ms: attemptDuration(attempt) },
           )
           .catch((e) => this.logger.warn(`Failed to cancel Provider Attempt ${attempt.id}: ${e}`));
       }),
@@ -772,21 +802,11 @@ export class ProxyMessageRecorder implements OnModuleDestroy {
     superseded: boolean,
   ): Promise<void> {
     if (!(await attempt.pendingWrite.catch(() => false))) return;
-    const richStatus = superseded ? 'fallback_error' : status === 429 ? 'rate_limited' : 'error';
-    const classified = classifyRow({
-      status: richStatus,
-      error_http_status: status,
-    });
-    const errorMessage = scrubSecrets(errorBody).trim().slice(0, 2000) || FAILED_WITHOUT_MESSAGE;
     await this.messageRepo.update(
       { id: attempt.id },
       {
-        status: normalizeStatus(richStatus),
-        error_message: errorMessage,
-        error_code: extractManifestErrorCode(errorMessage),
-        error_http_status: status,
-        duration_ms: Math.max(0, (attempt.completedAtMs ?? Date.now()) - attempt.startedAtMs),
-        ...classified,
+        ...failureColumns(status, errorBody, superseded),
+        duration_ms: attemptDuration(attempt),
       },
     );
   }

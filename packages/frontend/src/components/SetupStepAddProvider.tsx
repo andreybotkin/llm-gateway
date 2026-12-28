@@ -19,6 +19,7 @@ interface Props {
   baseUrl: string;
   hideFullKey?: boolean;
   platform?: string | null;
+  agentName?: string;
 }
 
 const PLATFORM_TO_TOOLKIT: Record<string, ToolkitId> = {
@@ -46,13 +47,13 @@ const SetupStepAddProvider: Component<Props> = (props) => {
     <div>
       <h3 class="setup-step__heading">
         {props.platform === 'hermes'
-          ? 'Connect your Hermes harness to Manifest'
+          ? 'Connect Hermes to Manifest'
           : props.platform === 'openclaw'
-            ? 'Connect your OpenClaw harness to Manifest'
+            ? 'Connect OpenClaw to Manifest'
             : props.platform === 'nanobot'
-              ? 'Connect your Nanobot harness to Manifest'
+              ? 'Connect Nanobot to Manifest'
               : props.platform === 'craft'
-                ? 'Connect your Craft harness to Manifest'
+                ? 'Connect Craft to Manifest'
                 : props.platform === 'n8n'
                   ? 'Connect n8n to Manifest'
                   : props.platform === 'claude-code'
@@ -61,7 +62,7 @@ const SetupStepAddProvider: Component<Props> = (props) => {
                       ? 'Connect OpenCode to Manifest'
                       : props.platform === 'codex'
                         ? 'Connect Codex to Manifest'
-                        : 'Connect your harness to Manifest'}
+                        : 'Connect your platform to Manifest'}
       </h3>
 
       {/* Platform-filtered mode: show only relevant content */}
@@ -86,7 +87,7 @@ const SetupStepAddProvider: Component<Props> = (props) => {
             <ClaudeCodeSetup {...snippetProps()} />
           </Match>
           <Match when={props.platform === 'opencode'}>
-            <OpenCodeSetup {...snippetProps()} />
+            <OpenCodeSetup {...snippetProps()} agentName={props.agentName} />
           </Match>
           <Match when={props.platform === 'codex'}>
             <CodexSetup {...snippetProps()} />
@@ -111,8 +112,7 @@ const SetupStepAddProvider: Component<Props> = (props) => {
       {/* Default / "other": show full tabbed UI */}
       <Show when={!isFiltered()}>
         <p class="setup-step__desc">
-          Point your harness at the Manifest endpoint using the model{' '}
-          <code class="setup-model-hint__code">auto</code>
+          Point your platform at the Manifest endpoint with the configuration below.
         </p>
 
         <div class="setup-segment" role="tablist" aria-label="Setup method">
@@ -269,7 +269,7 @@ const SetupStepAddProvider: Component<Props> = (props) => {
               <ClaudeCodeSetup {...snippetProps()} />
             </Match>
             <Match when={activeAgent() === 'opencode'}>
-              <OpenCodeSetup {...snippetProps()} />
+              <OpenCodeSetup {...snippetProps()} agentName={props.agentName} />
             </Match>
             <Match when={activeAgent() === 'codex'}>
               <CodexSetup {...snippetProps()} />

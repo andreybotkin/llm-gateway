@@ -1,28 +1,43 @@
 import { LimitCheckService } from './limit-check.service';
+import { settlePendingWork } from '../../common/utils/pending-work';
+import { toSqlTimestamp } from '../../common/utils/postgres-sql';
 import { NotificationRulesService } from './notification-rules.service';
 import { NotificationEmailService } from './notification-email.service';
 import { EmailProviderConfigService } from './email-provider-config.service';
 import { NotificationLogService } from './notification-log.service';
 import { ManifestRuntimeService } from '../../common/services/manifest-runtime.service';
+import { consumptionOf, type LimitTarget } from '../limit-target';
+import type { LimitConsumptionCacheService } from './limit-consumption-cache.service';
+
+/** The cache of LimitCheckService, reading straight through to the rules service. */
+const directConsumption = (rules: NotificationRulesService) =>
+  ({
+    read: (...args: [string, LimitTarget, 'tokens' | 'cost', string, string]) =>
+      consumptionOf(rules, ...args),
+  }) as unknown as LimitConsumptionCacheService;
 
 describe('LimitCheckService', () => {
   let service: LimitCheckService;
   let mockGetActiveBlockRules: jest.Mock;
   let mockGetConsumption: jest.Mock;
+  let mockGetTagConsumption: jest.Mock;
   let mockSendThresholdAlert: jest.Mock;
   let mockGetFullConfig: jest.Mock;
   let mockHasAlreadySent: jest.Mock;
   let mockInsertLog: jest.Mock;
   let mockResolveRecipientEmail: jest.Mock;
+  let mockRecordFailedEmail: jest.Mock;
   let mockRuntime: { getAuthBaseUrl: jest.Mock };
 
   beforeEach(() => {
     mockGetActiveBlockRules = jest.fn().mockResolvedValue([]);
     mockGetConsumption = jest.fn().mockResolvedValue(0);
+    mockGetTagConsumption = jest.fn().mockResolvedValue(0);
 
     const rulesService = {
       getActiveBlockRules: mockGetActiveBlockRules,
       getConsumption: mockGetConsumption,
+      getTagConsumption: mockGetTagConsumption,
     } as unknown as NotificationRulesService;
 
     mockSendThresholdAlert = jest.fn().mockResolvedValue(true);
@@ -39,11 +54,13 @@ describe('LimitCheckService', () => {
     };
 
     mockHasAlreadySent = jest.fn().mockResolvedValue(false);
-    mockInsertLog = jest.fn().mockResolvedValue(undefined);
+    mockInsertLog = jest.fn().mockResolvedValue('log-1');
+    mockRecordFailedEmail = jest.fn().mockResolvedValue(undefined);
     mockResolveRecipientEmail = jest.fn().mockResolvedValue(null);
     const notificationLog = {
       hasAlreadySent: mockHasAlreadySent,
       insertLog: mockInsertLog,
+      recordFailedEmail: mockRecordFailedEmail,
       resolveRecipientEmail: mockResolveRecipientEmail,
     } as unknown as NotificationLogService;
 
@@ -53,7 +70,50 @@ describe('LimitCheckService', () => {
       emailProviderConfig,
       mockRuntime as unknown as ManifestRuntimeService,
       notificationLog,
+      directConsumption(rulesService),
     );
+  });
+
+  it.each([
+    [false, [['log-1', 'r1']]],
+    [true, []],
+  ])(
+    'blocks whether or not the email is sent (%s), and plans a retry if not',
+    async (sent, calls) => {
+      mockGetActiveBlockRules.mockResolvedValue([
+        {
+          id: 'r1',
+          tenant_id: 'tenant-1',
+          agent_name: 'my-agent',
+          metric_type: 'tokens',
+          threshold: 50000,
+          period: 'day',
+        },
+      ]);
+      mockGetConsumption.mockResolvedValue(60000);
+      mockResolveRecipientEmail.mockResolvedValue('user@test.com');
+      mockSendThresholdAlert.mockResolvedValue(sent);
+
+      expect(await service.checkLimits('tenant-1', 'my-agent')).not.toBeNull();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockSendThresholdAlert).toHaveBeenCalledTimes(1);
+      expect(mockRecordFailedEmail.mock.calls).toEqual(calls);
+    },
+  );
+
+  it('answers without waiting for the email, and lets a stop wait for it', async () => {
+    mockGetActiveBlockRules.mockResolvedValue([
+      { id: 'r1', tenant_id: 't', agent_name: 'a', metric_type: 'tokens', threshold: 1 },
+    ]);
+    mockGetConsumption.mockResolvedValue(2);
+    mockResolveRecipientEmail.mockResolvedValue('user@test.com');
+    let answer!: (sent: boolean) => void;
+    mockSendThresholdAlert.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+    expect(await service.checkLimits('t', 'a')).not.toBeNull();
+    expect(await settlePendingWork(20)).toBe(1);
+    answer(true);
+    expect(await settlePendingWork(1_000)).toBe(0);
   });
 
   it('returns null when no block rules exist', async () => {
@@ -238,7 +298,7 @@ describe('LimitCheckService', () => {
       expect(mockSendThresholdAlert).toHaveBeenCalledWith(
         'test@example.com',
         expect.objectContaining({
-          agentName: 'my-agent',
+          target: { type: 'agent', agentName: 'my-agent' },
           metricType: 'tokens',
           threshold: 50000,
           actualValue: 60000,
@@ -256,6 +316,42 @@ describe('LimitCheckService', () => {
           metricType: 'tokens',
           agentName: 'my-agent',
         }),
+      );
+    });
+
+    it('counts the current clock hour for an hourly rule, and logs when it resets', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      jest.setSystemTime(new Date(2026, 2, 4, 23, 11, 0));
+      mockGetActiveBlockRules.mockResolvedValue([{ ...rule, period: 'hour' }]);
+      mockResolveRecipientEmail.mockResolvedValue('test@example.com');
+
+      try {
+        await service.checkLimits('tenant-1', 'my-agent');
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      } finally {
+        jest.useRealTimers();
+      }
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(mockGetConsumption).toHaveBeenCalledWith(
+        'tenant-1',
+        'my-agent',
+        'tokens',
+        '2026-03-04 23:00:00',
+        '2026-03-04 23:11:00',
+      );
+      // The period resets at the top of the next hour, across midnight here.
+      expect(mockInsertLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          periodStart: '2026-03-04 23:00:00',
+          periodEnd: '2026-03-05 00:00:00',
+          sentAt: toSqlTimestamp(new Date(2026, 2, 4, 23, 11, 0)),
+        }),
+      );
+      expect(mockSendThresholdAlert).toHaveBeenCalledWith(
+        'test@example.com',
+        expect.objectContaining({ periodResetDate: '2026-03-05 00:00:00' }),
+        undefined,
       );
     });
 
@@ -335,9 +431,101 @@ describe('LimitCheckService', () => {
       expect(mockResolveRecipientEmail).toHaveBeenCalledWith('tenant-1', 'local-user@real.com');
       expect(mockSendThresholdAlert).toHaveBeenCalledWith(
         'local-user@real.com',
-        expect.objectContaining({ agentName: 'my-agent' }),
+        expect.objectContaining({ target: { type: 'agent', agentName: 'my-agent' } }),
         providerConfig,
       );
+    });
+  });
+
+  describe('tag limits (C6)', () => {
+    const tagRule = {
+      id: 'r-tag',
+      tenant_id: 'tenant-1',
+      target_type: 'tag',
+      agent_id: null,
+      agent_name: null,
+      tag_name: 'project',
+      tag_value: 'website',
+      metric_type: 'cost',
+      threshold: 0.01,
+      period: 'month',
+    };
+
+    it('passes the key and the tags to the rule lookup', async () => {
+      await service.checkLimits('tenant-1', 'my-agent', { project: 'website' });
+      expect(mockGetActiveBlockRules).toHaveBeenCalledWith('tenant-1', 'my-agent', {
+        project: 'website',
+      });
+    });
+
+    it('blocks on the tag consumption, from any key, and names the tag', async () => {
+      mockGetActiveBlockRules.mockResolvedValue([tagRule]);
+      mockGetTagConsumption.mockResolvedValue(4.95);
+      mockResolveRecipientEmail.mockResolvedValue('test@example.com');
+
+      const result = await service.checkLimits('tenant-1', 'other-key', { project: 'website' });
+      expect(result).toEqual({
+        ruleId: 'r-tag',
+        metricType: 'cost',
+        threshold: 0.01,
+        actual: 4.95,
+        period: 'month',
+        target: { type: 'tag', tagName: 'project', tagValue: 'website' },
+      });
+      expect(mockGetConsumption).not.toHaveBeenCalled();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(mockInsertLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ruleId: 'r-tag',
+          agentName: null,
+          targetTag: 'project: website',
+        }),
+      );
+      expect(mockSendThresholdAlert).toHaveBeenCalledWith(
+        'test@example.com',
+        expect.objectContaining({
+          target: { type: 'tag', tagName: 'project', tagValue: 'website' },
+          targetUrl: 'http://localhost:3001/tags/project/website',
+          alertType: 'hard',
+        }),
+        undefined,
+      );
+    });
+
+    it('writes no target_tag for a key rule', async () => {
+      mockGetActiveBlockRules.mockResolvedValue([
+        {
+          id: 'r1',
+          tenant_id: 'tenant-1',
+          target_type: 'agent',
+          agent_name: 'my-agent',
+          metric_type: 'tokens',
+          threshold: 1,
+          period: 'day',
+        },
+      ]);
+      mockGetConsumption.mockResolvedValue(5);
+      await service.checkLimits('tenant-1', 'my-agent');
+      await new Promise((r) => setTimeout(r, 50));
+      expect(mockInsertLog).toHaveBeenCalledWith(
+        expect.objectContaining({ agentName: 'my-agent', targetTag: null }),
+      );
+    });
+
+    it('computes each target consumption once and checks the next target', async () => {
+      mockGetActiveBlockRules.mockResolvedValue([
+        { ...tagRule, id: 'a', threshold: 100 },
+        { ...tagRule, id: 'b', threshold: 50 },
+        { ...tagRule, id: 'c', tag_value: 'mobile-app', threshold: 1 },
+      ]);
+      mockGetTagConsumption.mockImplementation(async (_t: string, _n: string, value: string) =>
+        value === 'website' ? 10 : 2,
+      );
+      const result = await service.checkLimits('tenant-1', 'k', {
+        project: 'website',
+      });
+      expect(result?.ruleId).toBe('c');
+      expect(mockGetTagConsumption).toHaveBeenCalledTimes(2);
     });
   });
 });

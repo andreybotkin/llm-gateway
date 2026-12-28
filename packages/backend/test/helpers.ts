@@ -5,7 +5,6 @@ import {
   INestApplication,
   Injectable,
   UnauthorizedException,
-  ValidationPipe,
 } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { CacheModule } from '@nestjs/cache-manager';
@@ -38,11 +37,12 @@ import { PlaygroundColumn } from '../src/entities/playground-column.entity';
 import { ReasoningContentCacheEntry } from '../src/entities/reasoning-content-cache-entry.entity';
 import { AgentEnabledProvider } from '../src/entities/agent-enabled-provider.entity';
 import { BackfillState } from '../src/entities/backfill-state.entity';
-import { PublicErrorPage } from '../src/entities/public-error-page.entity';
 import { WaitlistClaim } from '../src/entities/waitlist-claim.entity';
 import { TenantRequestUsage } from '../src/entities/tenant-request-usage.entity';
 import { CliAuthCode } from '../src/entities/cli-auth-code.entity';
 import { CacheInvalidation } from '../src/entities/cache-invalidation.entity';
+import { TenantTag } from '../src/entities/tenant-tag.entity';
+import { ListView } from '../src/entities/list-view.entity';
 import { AuthModule } from '../src/auth/auth.module';
 import { HealthModule } from '../src/health/health.module';
 import { AnalyticsModule } from '../src/analytics/analytics.module';
@@ -54,9 +54,13 @@ import { RoutingModule } from '../src/routing/routing.module';
 import { PlaygroundModule } from '../src/playground/playground.module';
 import { CommonModule } from '../src/common/common.module';
 import { SetupModule } from '../src/setup/setup.module';
-import { WaitlistModule } from '../src/waitlist/waitlist.module';
 import { CrmMetricsModule } from '../src/crm-metrics/crm-metrics.module';
+import { ModelDeprecationsModule } from '../src/model-deprecations/model-deprecations.module';
 import { ProviderModelFetcherService } from '../src/model-discovery/provider-model-fetcher.service';
+import { TagsModule } from '../src/tags/tags.module';
+import { ListViewsModule } from '../src/list-views/list-views.module';
+import { applyTagQueryParser } from '../src/common/utils/tag-query-parser';
+import { createGlobalValidationPipe } from '../src/common/pipes/global-validation.pipe';
 
 export const TEST_USER_ID = 'test-user-001';
 export const TEST_API_KEY = 'test-api-key-001';
@@ -86,13 +90,20 @@ const entities = [
   ReasoningContentCacheEntry,
   AgentEnabledProvider,
   BackfillState,
-  PublicErrorPage,
   WaitlistClaim,
   TenantRequestUsage,
   CliAuthCode,
   CacheInvalidation,
+  TenantTag,
+  ListView,
 ];
 const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
+// Catalogs the backend downloads while it boots. No spec reads them, and
+// models.dev alone is several megabytes to download and parse for each file.
+const SKIPPED_CATALOG_URLS = [
+  'https://models.dev/api.json',
+  'https://raw.githubusercontent.com/anomalyco/opencode/',
+];
 const OPENROUTER_MODELS_FIXTURE = {
   data: [
     {
@@ -230,7 +241,12 @@ export async function createTestApp(options: CreateTestAppOptions = {}): Promise
   process.env['NODE_ENV'] = 'test';
   process.env['BETTER_AUTH_SECRET'] =
     process.env['BETTER_AUTH_SECRET'] ?? 'test-secret-for-e2e-at-least-32chars!!';
-  const restoreFetch = stubOpenRouterPricingFetch();
+  // No e2e run should download the public model deprecation catalogue. A spec
+  // that needs one clears this and loads a fixture through the service.
+  process.env['MODEL_DEPRECATIONS_DISABLED'] = process.env['MODEL_DEPRECATIONS_DISABLED'] || 'true';
+  // Same for the provider-parameter catalog: the vendored copy is enough.
+  process.env['MODELPARAMS_API_DISABLED'] = process.env['MODELPARAMS_API_DISABLED'] || 'true';
+  const restoreFetch = stubCatalogFetches();
 
   try {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -244,14 +260,16 @@ export async function createTestApp(options: CreateTestAppOptions = {}): Promise
         AuthModule,
         HealthModule,
         AnalyticsModule,
+        TagsModule,
+        ListViewsModule,
         OtlpModule,
         NotificationsModule,
         ModelPricesModule,
         RoutingModule,
         PlaygroundModule,
         SetupModule,
-        WaitlistModule,
         CrmMetricsModule,
+        ModelDeprecationsModule,
       ],
       providers: [{ provide: APP_GUARD, useClass: MockSessionGuard }],
     })
@@ -262,15 +280,9 @@ export async function createTestApp(options: CreateTestAppOptions = {}): Promise
       .compile();
 
     const app = moduleFixture.createNestApplication();
-    app.useGlobalPipes(
-      new ValidationPipe({
-        transform: true,
-        whitelist: true,
-        // Mirror the global pipe in main.ts so E2E exercises the real
-        // strict-DTO behavior (unknown fields → 400, not silently stripped).
-        forbidNonWhitelisted: true,
-      }),
-    );
+    applyTagQueryParser(app);
+    // The same pipe as main.ts, so E2E exercises the real strict-DTO behavior.
+    app.useGlobalPipes(createGlobalValidationPipe());
     options.configureApp?.(app);
     await app.init();
 
@@ -359,7 +371,7 @@ export function stubProviderDiscoveryFetch(): () => void {
   };
 }
 
-function stubOpenRouterPricingFetch(): () => void {
+function stubCatalogFetches(): () => void {
   const originalFetch = global.fetch;
 
   global.fetch = (async (
@@ -372,6 +384,9 @@ function stubOpenRouterPricingFetch(): () => void {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
+    }
+    if (SKIPPED_CATALOG_URLS.some((prefix) => url.startsWith(prefix))) {
+      return new Response('', { status: 503 });
     }
     return originalFetch(input, init);
   }) as typeof fetch;

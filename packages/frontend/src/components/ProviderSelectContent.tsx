@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onMount, Show, type Component } from 'solid-js';
+import { createEffect, createMemo, createSignal, onMount, Show, type Component } from 'solid-js';
 import { normalizeProviderName } from 'manifest-shared';
 import { PROVIDERS, type ProviderDef } from '../services/providers.js';
 import {
@@ -39,8 +39,10 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
 
   const deepLink = props.providerDeepLink;
   const deepLinkProv = deepLink ? PROVIDERS.find((p) => p.id === deepLink.providerId) : null;
+  const deepLinkLocalProvider =
+    deepLink?.authType === 'local' && deepLinkProv?.defaultLocalPort ? deepLinkProv : null;
   // A `custom:<id>` deep link can't resolve to a standard PROVIDERS entry; it
-  // targets a custom provider whose editor we open directly (see onMount below).
+  // targets a custom provider whose editor we open directly (see the effect below openLocalServer).
   const deepLinkCustomId = deepLink?.providerId.startsWith('custom:')
     ? deepLink.providerId.slice('custom:'.length)
     : null;
@@ -52,23 +54,8 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
   onMount(async () => {
     setIsSelfHosted(await checkIsSelfHosted());
   });
-  // Custom-provider deep link: open the custom editor for the matching id
-  // instead of leaving the modal on the provider list (which can't resolve a
-  // `custom:` id). An effect (not onMount) covers custom providers that load
-  // asynchronously after the modal opens; the guard fires it at most once.
-  let customDeepLinkOpened = false;
-  if (deepLinkCustomId) {
-    createEffect(() => {
-      if (customDeepLinkOpened) return;
-      const cp = (props.customProviders ?? []).find((c) => c.id === deepLinkCustomId);
-      if (cp) {
-        customDeepLinkOpened = true;
-        openEditCustom(cp);
-      }
-    });
-  }
   const [selectedProvider, setSelectedProvider] = createSignal<string | null>(
-    deepLinkProv ? deepLinkProv.id : null,
+    deepLinkLocalProvider ? null : (deepLinkProv?.id ?? null),
   );
   const [selectedAuthType, setSelectedAuthType] = createSignal<AuthType>(
     deepLink?.authType ?? (deepLinkProv?.subscriptionOnly ? 'subscription' : 'api_key'),
@@ -78,10 +65,27 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
   const [editingCustomProvider, setEditingCustomProvider] = createSignal<CustomProviderData | null>(
     null,
   );
-  const [localServerProvider, setLocalServerProvider] = createSignal<ProviderDef | null>(null);
+  const [localServerProvider, setLocalServerProvider] = createSignal<ProviderDef | null>(
+    deepLinkLocalProvider,
+  );
   const [localServerEditData, setLocalServerEditData] = createSignal<
     CustomProviderData | undefined
   >(undefined);
+  const savedLocalServer = createMemo(() => {
+    const provider = localServerProvider();
+    if (!provider) return undefined;
+    return (
+      localServerEditData() ??
+      props.customProviders?.find(
+        (custom) => custom.name.toLowerCase() === provider.name.toLowerCase(),
+      )
+    );
+  });
+  const localServerDetail = () => {
+    const provider = localServerProvider();
+    if (!provider || showCustomForm() || editingCustomProvider()) return undefined;
+    return { provider, editData: savedLocalServer() };
+  };
   const [busy, setBusy] = createSignal(false);
   const [keyInput, setKeyInput] = createSignal('');
   const [editing, setEditing] = createSignal(false);
@@ -201,6 +205,24 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
     setLocalServerProvider(prov);
   };
 
+  // Custom-provider deep link: open the custom editor for the matching id
+  // instead of leaving the modal on the provider list (which can't resolve a
+  // `custom:` id). An effect (not onMount) covers custom providers that load
+  // asynchronously after the modal opens; the guard fires it at most once.
+  // Declared after openEditCustom and the signals it sets: the effect can run
+  // synchronously at creation, which would otherwise hit them in their TDZ.
+  let customDeepLinkOpened = false;
+  if (deepLinkCustomId) {
+    createEffect(() => {
+      if (customDeepLinkOpened) return;
+      const cp = (props.customProviders ?? []).find((c) => c.id === deepLinkCustomId);
+      if (cp) {
+        customDeepLinkOpened = true;
+        openEditCustom(cp);
+      }
+    });
+  }
+
   const handleLocalToggle = async (providerKey: string) => {
     // The Local tab's toggle-off action deactivates the tenant_providers row
     // without touching the custom_providers row (for LM Studio): the user
@@ -257,24 +279,25 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
 
   return (
     <>
-      {/* -- Local Server Detail View (LM Studio) -- */}
-      <Show when={localServerProvider() && !showCustomForm() && !editingCustomProvider()}>
-        <div class="provider-modal__view provider-modal__view--from-right">
-          <LocalServerDetailView
-            agentName={props.agentName}
-            provider={localServerProvider()!}
-            editData={localServerEditData()}
-            onConnected={() => {
-              completeToList();
-              props.onUpdate();
-            }}
-            onBack={goBack}
-            onOpenCustomForm={() => {
-              setLocalServerProvider(null);
-              openCustomForm();
-            }}
-          />
-        </div>
+      <Show keyed when={localServerDetail()}>
+        {({ provider, editData }) => (
+          <div class="provider-modal__view provider-modal__view--from-right">
+            <LocalServerDetailView
+              agentName={props.agentName}
+              provider={provider}
+              editData={editData}
+              onConnected={() => {
+                goBack();
+                props.onUpdate();
+              }}
+              onBack={goBack}
+              onOpenCustomForm={() => {
+                setLocalServerProvider(null);
+                openCustomForm();
+              }}
+            />
+          </div>
+        )}
       </Show>
 
       {/* -- Custom Provider Form View (create or edit) -- */}

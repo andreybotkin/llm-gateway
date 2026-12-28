@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@solidjs/testing-library';
 import { FREE_PLAN_REQUESTS_PER_MONTH } from 'manifest-shared';
@@ -316,6 +317,17 @@ describe('Account', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('u1');
   });
 
+  it('says so when the user ID cannot be copied', async () => {
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error('denied'));
+    const { container } = render(() => <Account />);
+    fireEvent.click(container.querySelector('.settings-card__copy-btn')!);
+    await waitFor(() =>
+      expect(mockToastError).toHaveBeenCalledWith(
+        'Copy failed. Select the ID and copy it manually',
+      ),
+    );
+  });
+
   it('reads stored theme on mount', () => {
     localStorage.setItem('theme', 'dark');
     render(() => <Account />);
@@ -521,7 +533,7 @@ describe('Account', () => {
       mockGetBillingStatus.mockResolvedValue(proStatus);
       render(() => <Account />);
       const button = await screen.findByText('Manage subscription');
-      expect(screen.getByText('Pro · $20/mo')).toBeDefined();
+      expect(screen.getByText('Pro · $20/mo + tax')).toBeDefined();
       expect(screen.getByText('Unlimited')).toBeDefined();
       expect(screen.queryByText(/No subscription\./)).toBeNull();
       fireEvent.click(button);

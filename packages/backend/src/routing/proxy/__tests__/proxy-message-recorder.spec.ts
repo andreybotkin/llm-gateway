@@ -34,6 +34,7 @@ const ctx: IngestionContext = {
   agentId: 'agent-1',
   agentName: 'test-agent',
   userId: 'user-1',
+  tags: {},
 };
 
 describe('ProxyMessageRecorder', () => {
@@ -106,6 +107,7 @@ describe('ProxyMessageRecorder', () => {
           authType: 'api_key',
           tenantProviderId: 'connection-1',
           keyLabel: 'Work',
+          direct: true,
         }),
       ).resolves.toBe(true);
       await recorder.completePendingProviderFailure(attempt, 429, 'rate limited', true);
@@ -117,6 +119,8 @@ describe('ProxyMessageRecorder', () => {
           attempt_number: 2,
           status: 'pending',
           auth_type: 'api_key',
+          routing_tier: 'direct',
+          routing_reason: 'direct',
           tenant_provider_id: 'connection-1',
           provider_key_label: 'Work',
         }),
@@ -184,6 +188,7 @@ describe('ProxyMessageRecorder', () => {
         expect.objectContaining({
           status: 'failed',
           error_code: 'M102',
+          error_origin: 'config',
           error_http_status: 401,
           superseded: true,
         }),
@@ -208,6 +213,7 @@ describe('ProxyMessageRecorder', () => {
           model: 'gpt-5',
           authType: 'subscription',
           keyLabel: 'Work',
+          direct: true,
         },
         requestDurationMs: 150,
         traceId: 'trace-cancelled',
@@ -222,6 +228,8 @@ describe('ProxyMessageRecorder', () => {
           provider: 'openai',
           model: 'gpt-5',
           auth_type: 'subscription',
+          routing_tier: 'direct',
+          routing_reason: 'direct',
           // A cancelled row has no terminal writer to fill this in, so it has
           // to come from the attempt start.
           provider_key_label: 'Work',
@@ -273,6 +281,49 @@ describe('ProxyMessageRecorder', () => {
       expect(updateMock).toHaveBeenCalledWith(
         { id: 'attempt-in-flight', status: 'pending' },
         expect.objectContaining({ status: 'cancelled', duration_ms: expect.any(Number) }),
+      );
+    });
+
+    it('stores an Attempt the provider failed before the caller left as that failure', async () => {
+      const attempt = (
+        id: string,
+        failure?: ProviderAttemptRef['failure'],
+      ): ProviderAttemptRef => ({
+        id,
+        attemptNumber: 1,
+        startedAtMs: 1_000,
+        startedAt: '1970-01-01T00:00:01.000Z',
+        completedAtMs: 1_100,
+        pendingWrite: Promise.resolve(true),
+        failure,
+      });
+      const primary = attempt('primary', { status: 502, errorBody: 'stream died' });
+      const last = attempt('last', { status: 429, errorBody: 'slow down' });
+      updateMock.mockResolvedValue({});
+
+      await recorder.recordCancelledRequest(ctx, { requestId: 'request-1', attempt: last });
+      expect(updateMock).not.toHaveBeenCalled();
+      await recorder.cancelPendingProviderAttempts([primary, last]);
+
+      expect(updateMock).toHaveBeenCalledWith(
+        { id: 'primary', status: 'pending' },
+        expect.objectContaining({
+          status: 'failed',
+          error_message: 'stream died',
+          error_http_status: 502,
+          error_origin: 'provider',
+          superseded: true,
+          duration_ms: 100,
+        }),
+      );
+      expect(updateMock).toHaveBeenCalledWith(
+        { id: 'last', status: 'pending' },
+        expect.objectContaining({
+          status: 'failed',
+          error_http_status: 429,
+          error_origin: 'provider',
+          superseded: false,
+        }),
       );
     });
 
@@ -942,7 +993,7 @@ describe('ProxyMessageRecorder', () => {
     it('keeps the failed row and stamps the decision when a heal did not clear the block', async () => {
       const before = Date.now();
       await recorder.recordManifestBlockedRequest(ctx, {
-        errorMessage: '[🦚 Manifest M302] Model "ghost" is not available for this agent.',
+        errorMessage: '[🦚 Manifest M302] Model "ghost" is not available for this key.',
         errorCode: 'M302',
         reason: 'model_not_available',
         autofix: {
@@ -983,7 +1034,7 @@ describe('ProxyMessageRecorder', () => {
     it('finalizes the real provider retry when a patched M302 still fails', async () => {
       const completeFailure = jest.fn().mockResolvedValue(undefined);
       await recorder.recordManifestBlockedRequest(ctx, {
-        errorMessage: '[🦚 Manifest M302] Model "ghost" is not available for this agent.',
+        errorMessage: '[🦚 Manifest M302] Model "ghost" is not available for this key.',
         errorCode: 'M302',
         reason: 'model_not_available',
         attempt: {
@@ -2442,6 +2493,7 @@ describe('ProxyMessageRecorder', () => {
           agentId: `a-${i}`,
           agentName: 'test',
           userId: 'user-1',
+          tags: {},
         };
         await recorder.recordProviderError(agentCtx, 429, 'rate limited');
       }
@@ -2460,6 +2512,7 @@ describe('ProxyMessageRecorder', () => {
           agentId: 'a-overflow',
           agentName: 'test',
           userId: 'user-1',
+          tags: {},
         };
         await recorder.recordProviderError(overflowCtx, 429, 'rate limited');
         expect(insertMock).toHaveBeenCalledTimes(1);

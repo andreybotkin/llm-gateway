@@ -9,6 +9,8 @@ import { CustomProvider } from '../../entities/custom-provider.entity';
 import { HeaderTier } from '../../entities/header-tier.entity';
 import { MANIFEST_ORIGIN_PREDICATE } from './query-helpers';
 import type { MessageStatusFilter, MessageTriggerFilter } from '../dto/messages-query.dto';
+import { computeCutoff } from '../../common/utils/postgres-sql';
+import { rangeToInterval } from '../../common/utils/range.util';
 
 describe('MessagesQueryService', () => {
   let service: MessagesQueryService;
@@ -140,6 +142,15 @@ describe('MessagesQueryService', () => {
     expect(result.items[0]).toHaveProperty('cache_read_tokens', 500);
     expect(result.items[0]).toHaveProperty('cache_creation_tokens', 100);
     expect(result.items[0]).toHaveProperty('duration_ms', 1200);
+  });
+
+  it('keeps a rolling window for a daily range (S4-D6)', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-06-10T15:30:00Z'));
+    await service.getMessages({ range: '7d', tenantId: 'test-user', limit: 20 });
+    expect(mockQbRef.where).toHaveBeenCalledWith('at.timestamp >= :cutoff', {
+      cutoff: computeCutoff(rangeToInterval('7d')),
+    });
+    jest.useRealTimers();
   });
 
   it('returns provider_labels mapping custom provider ids to display names', async () => {
@@ -689,6 +700,25 @@ describe('MessagesQueryService', () => {
     const result = await service.getMessages({ range: '24h', tenantId: 'test-user', limit: 20 });
     expect(result.total_count).toBe(10);
     expect(mockGetRawOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('count_only answers the total without reading a page', async () => {
+    mockGetRawOne.mockResolvedValueOnce({ total: 42 });
+
+    const result = await service.getMessages({
+      range: '24h',
+      tenantId: 'test-user',
+      limit: 20,
+      count_only: true,
+    });
+
+    expect(result).toMatchObject({
+      items: [],
+      next_cursor: null,
+      total_count: 42,
+      total_count_exact: true,
+    });
+    expect(mockGetRawMany).not.toHaveBeenCalled();
   });
 
   it('first page always runs a fresh count even when one is cached', async () => {

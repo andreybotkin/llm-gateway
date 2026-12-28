@@ -28,11 +28,10 @@ import { SseModule } from './sse/sse.module';
 import { GithubModule } from './github/github.module';
 import { ServicesContactModule } from './services-contact/services-contact.module';
 import { VersionModule } from './version/version.module';
-import { ErrorPagesModule } from './error-pages/error-pages.module';
+import { ModelDeprecationsModule } from './model-deprecations/model-deprecations.module';
 import { SetupModule } from './setup/setup.module';
 import { FreeModelsModule } from './free-models/free-models.module';
 import { TelemetryModule } from './telemetry/telemetry.module';
-import { WaitlistModule } from './waitlist/waitlist.module';
 import { BillingModule } from './billing/billing.module';
 import { DiscoveryModule } from './discovery/discovery.module';
 import { CrmMetricsModule } from './crm-metrics/crm-metrics.module';
@@ -40,6 +39,8 @@ import { McpModule } from './mcp/mcp.module';
 import { mcpAvailability } from './auth/mcp-availability';
 import { isSelfHosted } from './common/utils/detect-self-hosted';
 import { DebugSentryController } from './sentry/debug-sentry.controller';
+import { TagsModule } from './tags/tags.module';
+import { ListViewsModule } from './list-views/list-views.module';
 
 const frontendPath = resolveFrontendDir();
 const ONE_YEAR_S = 365 * 24 * 60 * 60;
@@ -106,6 +107,8 @@ const mcpImports = mcpAvailability().enabled ? [McpModule] : [];
     AuthModule,
     HealthModule,
     AnalyticsModule,
+    TagsModule,
+    ListViewsModule,
     OtlpModule,
     ModelPricesModule,
     NotificationsModule,
@@ -115,12 +118,11 @@ const mcpImports = mcpAvailability().enabled ? [McpModule] : [];
     GithubModule,
     ServicesContactModule,
     VersionModule,
-    ErrorPagesModule,
+    ModelDeprecationsModule,
     SetupModule,
     FreeModelsModule,
     TelemetryModule,
     BackfillModule,
-    WaitlistModule,
     BillingModule,
     DiscoveryModule,
     ...mcpImports,

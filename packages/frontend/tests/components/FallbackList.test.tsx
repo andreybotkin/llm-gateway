@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@solidjs/testing-library';
 import type { ProviderParamSpecCatalog } from 'manifest-shared';
@@ -147,6 +148,11 @@ describe('FallbackList', () => {
     const cards = container.querySelectorAll('.fallback-list__card');
     expect(cards[0]?.classList.contains('fallback-list__card--skipped')).toBe(false);
     expect(cards[1]?.classList.contains('fallback-list__card--skipped')).toBe(true);
+    const names = container.querySelectorAll('.fallback-list__model');
+    expect(names[0]?.getAttribute('title')).not.toContain('Skipped');
+    expect(names[1]?.getAttribute('title')).toBe(
+      'legacy-model\nSkipped while Stream mode is active',
+    );
     expect(container.querySelector('.routing-card__skipped-badge')?.textContent).toContain(
       'Skipped in Stream',
     );
@@ -317,6 +323,7 @@ describe('FallbackList', () => {
 
     const modelLabel = container.querySelector('.fallback-list__model');
     expect(modelLabel?.textContent).toBe('Model Alpha');
+    expect(modelLabel?.getAttribute('title')).toBe('Model Alpha (model-a)');
   });
 
   it('falls back to getModelLabel when model has no display_name but has provider', () => {
@@ -1322,6 +1329,7 @@ describe('FallbackList', () => {
       // attribute (Solid lazily reads child props — `setParams` only fires
       // when the affordance calls it on save).
       fireEvent.click(btn!);
+      await vi.dynamicImportSettled();
       const toggle = await waitFor(() => getByRole('button', { name: /Thinking mode/ }));
       fireEvent.click(toggle);
       fireEvent.click(getByRole('button', { name: 'Save' }));

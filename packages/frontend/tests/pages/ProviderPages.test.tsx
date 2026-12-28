@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockSetSearchParams = vi.fn();
@@ -55,7 +55,9 @@ vi.mock('../../src/components/CustomProviderForm.jsx', () => ({
 
 vi.mock('../../src/components/ProviderIcon.jsx', () => ({
   providerIcon: (providerId: string) =>
-    providerId === 'openai' ? <span data-testid="provider-icon" /> : null,
+    providerId === 'openai' || providerId === 'llamacpp' ? (
+      <span data-testid="provider-icon" data-provider-icon={providerId} />
+    ) : null,
 }));
 
 vi.mock('../../src/services/providers.js', async (importOriginal) => ({
@@ -71,6 +73,7 @@ vi.mock('../../src/services/providers.js', async (importOriginal) => ({
     },
     { id: 'groq', name: 'Groq' },
     { id: 'ollama', name: 'Ollama', localOnly: true },
+    { id: 'llamacpp', name: 'llama.cpp', localOnly: true, defaultLocalPort: 8080 },
   ],
 }));
 
@@ -116,10 +119,10 @@ vi.mock('../../src/services/api/analytics.js', () => ({
   CONNECTION_SUCCESS_RATE_TOOLTIP:
     'Successful attempts over all attempts for this connection, on the filtered period.',
   CONNECTION_HARNESS_SUCCESS_RATE_TOOLTIP:
-    'Successful attempts over all attempts for this harness on this connection.',
-  HARNESS_SUCCESS_RATE_TOOLTIP: 'Successful requests over all requests for this harness.',
+    'Successful attempts over all attempts for this key on this connection.',
+  HARNESS_SUCCESS_RATE_TOOLTIP: 'Successful requests over all requests for this key.',
   HARNESS_TOTAL_REQUESTS_TOOLTIP:
-    'Logical requests from this harness, one per call, whatever the number of attempts.',
+    'Logical requests from this key, one per call, whatever the number of attempts.',
   attemptSuccessRate: (row: { attempts: number; succeeded?: number }) =>
     !row.attempts || row.succeeded == null ? null : row.succeeded / row.attempts,
   getPerProviderReliability: () => Promise.resolve([]),
@@ -134,8 +137,10 @@ vi.mock('../../src/services/sse.js', () => ({
 }));
 
 const mockRenameProviderKey = vi.fn();
+const mockEnableConnectionForAllKeys = vi.fn();
 vi.mock('../../src/services/api/routing.js', () => ({
   renameProviderKey: (...args: unknown[]) => mockRenameProviderKey(...args),
+  enableConnectionForAllKeys: (...args: unknown[]) => mockEnableConnectionForAllKeys(...args),
 }));
 
 // Sparkline is excluded from coverage and renders a real <canvas>-backed chart;
@@ -308,6 +313,61 @@ describe('provider pages', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: 'provider modal' })).toBeNull();
     });
+  });
+
+  it('enables a connection made on the page on every key, and only the new one', async () => {
+    // One connection failing (its error toast is already shown) does not stop the others.
+    mockEnableConnectionForAllKeys
+      .mockRejectedValueOnce(new Error('one failed'))
+      .mockResolvedValue({ ok: true });
+    let connected = false;
+    mockGetAgentProviders.mockImplementation(async () =>
+      connected
+        ? [
+            { id: 'old', is_active: true },
+            { id: 'off', is_active: true },
+            { id: 'new', is_active: true },
+          ]
+        : [
+            { id: 'old', is_active: true },
+            { id: 'off', is_active: false },
+          ],
+    );
+    render(() => <Subscriptions />);
+    await waitForConnectedAgent('ChatGPT');
+
+    fireEvent.click(screen.getAllByText('Connect')[0]!);
+    await waitFor(() => expect(mockGetAgentProviders).toHaveBeenCalled());
+    connected = true;
+    fireEvent.click(await screen.findByText('update'));
+
+    await waitFor(() => expect(mockEnableConnectionForAllKeys).toHaveBeenCalledTimes(2));
+    expect(mockEnableConnectionForAllKeys).toHaveBeenCalledWith('off');
+    expect(mockEnableConnectionForAllKeys).toHaveBeenCalledWith('new');
+    expect(mockEnableConnectionForAllKeys).not.toHaveBeenCalledWith('old');
+  });
+
+  it('enables nothing when the connections before the update never loaded', async () => {
+    let recovered = false;
+    mockGetAgentProviders.mockImplementation(async () => {
+      if (!recovered) throw new Error('down');
+      return [{ id: 'existing', is_active: true }];
+    });
+    render(() => <Subscriptions />);
+    await waitForConnectedAgent('ChatGPT');
+
+    fireEvent.click(screen.getAllByText('Connect')[0]!);
+    await waitFor(() => expect(mockGetAgentProviders).toHaveBeenCalled());
+    const callsBefore = mockGetAgentProviders.mock.calls.length;
+    recovered = true;
+    fireEvent.click(await screen.findByText('update'));
+
+    await waitFor(() =>
+      expect(mockGetAgentProviders.mock.calls.length).toBeGreaterThan(callsBefore),
+    );
+    // Let the update handler finish after its refetches settle.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockEnableConnectionForAllKeys).not.toHaveBeenCalled();
   });
 
   it('renders inactive subscription rows even when they have no usage', async () => {
@@ -794,6 +854,85 @@ describe('provider pages', () => {
     // Local providers use the "Connected" label rather than an active-count.
     await waitFor(() => expect(screen.getAllByText('Connected').length).toBeGreaterThan(0));
   });
+
+  it.each(['Grid', 'List'])(
+    'edits the existing llama.cpp connection from the %s view',
+    async (view) => {
+      const localSummary = globalProvidersResponse.providers[2];
+      mockGetGlobalProviders.mockResolvedValue({
+        ...globalProvidersResponse,
+        providers: [
+          ...globalProvidersResponse.providers,
+          {
+            ...localSummary,
+            provider: 'llamacpp',
+            connections: [connection('legacy-llama', 'Old connection', false)],
+          },
+          {
+            ...localSummary,
+            provider: 'custom:cp-llama',
+            display_name: 'llama.cpp',
+            connections: [connection('local-llama', 'My llama.cpp')],
+          },
+          {
+            ...localSummary,
+            provider: 'custom:cp-alias',
+            display_name: 'llama-cpp',
+            connections: [connection('local-alias', 'Backup llama.cpp')],
+          },
+          {
+            ...localSummary,
+            provider: 'custom:cp-other',
+            display_name: 'Other local server',
+            connections: [connection('local-other', 'My other server')],
+          },
+        ],
+      });
+      mockGetProviderUsage.mockResolvedValue({
+        providers: [
+          {
+            provider: 'llamacpp',
+            auth_type: 'local',
+            key_label: 'Old connection',
+            consumption_tokens: 237,
+            consumption_messages: 1,
+            consumption_cost: 0,
+            attempts_30d: 1,
+            succeeded_30d: 1,
+            last_used_at: '2026-06-01T00:00:00Z',
+            sparkline_7d: [],
+          },
+        ],
+      });
+
+      render(() => <LocalProviders />);
+      await waitForConnectedAgent('My llama.cpp');
+      fireEvent.click(screen.getByLabelText(`${view} view`));
+
+      const attempts = screen
+        .getByText('Total attempts (30d)', { selector: '.overview-stat-card__label' })
+        .closest<HTMLElement>('.overview-stat-card')!;
+      await waitFor(() => expect(within(attempts).getByText('1')).toBeDefined());
+      const edit = await screen.findByRole('button', { name: 'Edit', exact: true });
+      const catalogEntry = edit.closest(view === 'Grid' ? '.panel' : 'tr') as HTMLElement;
+      expect(within(catalogEntry).getByText('llama.cpp')).toBeDefined();
+      expect(within(catalogEntry).getByText('Connected')).toBeDefined();
+      expect(screen.queryByText('Old connection')).toBeNull();
+      const aliasRow = screen.getByText('Backup llama.cpp').closest<HTMLElement>('tr')!;
+      expect(aliasRow.querySelector('[data-provider-icon="llamacpp"]')).not.toBeNull();
+      expect(within(aliasRow).queryByText('Custom', { exact: true })).toBeNull();
+      const customRow = screen.getByText('Other local server').closest<HTMLElement>('tr')!;
+      expect(within(customRow).getByText('Custom', { exact: true })).toBeDefined();
+      expect(screen.getAllByText('Custom', { exact: true })).toHaveLength(1);
+
+      fireEvent.click(edit);
+      expect(mockProviderSelectModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerDeepLink: { providerId: 'custom:cp-llama', authType: 'local' },
+        }),
+      );
+    },
+  );
 
   it('opens and closes the custom provider modal on the BYOK page', async () => {
     render(() => <Byok />);

@@ -1,5 +1,215 @@
 # manifest
 
+## 6.35.7
+
+### Patch Changes
+
+- 0a62336: The bundled Docker Compose file now restarts the gateway and its database after a crash or a host reboot. They stay stopped when you stop them yourself. Existing installs keep their old file: add `restart: unless-stopped` to both services, then run `docker compose up -d`.
+- 957be89: The header suggestions in "Create custom tier" load much faster for a key with a long history. For a key with more than 20,000 attempts with headers in the last 7 days, they come from the latest 20,000 only: a header that only older requests carried is no longer suggested, but you can still type it.
+- 01cc650: A gateway that stops now waits for the email of a limit that just blocked a request, within the same 5 seconds it already gives to request records. Before, a stop at that moment could lose the email.
+
+## 6.35.6
+
+### Patch Changes
+
+- 5a59693: Dashboard API and `mnfst` CLI calls answer faster: an API key is hashed once every five minutes instead of on every request. Revoked and expired keys are still refused at once.
+- cffa2d0: The model picker opens faster for providers with many models, such as OpenRouter.
+- 9d0cb63: The gateway no longer loads email components it does not use. Loading the email templates takes about a second of CPU and 35 MB less.
+- 25986fa: The Docker healthcheck uses about half the CPU it did. It runs every 30 seconds, and cost more than the idle gateway itself.
+- a18f5fe: Streaming answers use about half the CPU in the gateway: events that carry no token usage are no longer parsed again to look for it.
+- 27fc1c5: A dashboard tab in the background no longer refreshes with every request. It catches up as soon as you open it again.
+- 735564b: The Docker image is about 16 MB smaller: it no longer carries packages that only the dashboard build needs.
+
+## 6.35.5
+
+### Patch Changes
+
+- cd04ef4: A caller who disconnects before the first token of a streaming answer is now recorded as cancelled, not as a provider failure, and nothing more is sent to a provider for that request.
+- 07db44b: When the database cannot be reached, requests with a valid key get HTTP 503 with a "try again shortly" message. Before, they were told the key might have been rotated or deleted, and streaming requests got that text as a normal HTTP 200 answer.
+- 7336ef6: Streaming requests now fall back when the provider ends an HTTP 200 stream without any output and reports no prompt tokens, as non-streaming requests already do. Before, the client got an empty answer and the request was counted as a success.
+- c00025a: `docker stop` and `docker compose down` take a second or two when the gateway is idle, instead of 10 seconds and a forced kill. The gateway now exits by itself once running answers are finished, after waiting up to 5 seconds for their logs and recordings. Docker still cuts an answer that outlasts its stop timeout. The bundled compose file sets `SHUTDOWN_DRAIN_MS=0`, because a single container has no replica to hand traffic to; the image default stays at 10000 for installs behind a load balancer.
+- e184b16: Recent Requests and Model usage show sooner on a key's Overview page. The page no longer waits for request totals it does not display.
+- 992e99d: The Requests page shows the total for a filter faster on accounts with many requests. The dashboard now asks only for the total, instead of also reading a page of requests it did not use.
+- 1dceb63: The Overview loads faster on accounts with a lot of traffic: its request outcomes (success, healed, fallback, error) and per-key request counts no longer join and sort every provider attempt of the period. These widgets also no longer fail on long ranges when Postgres runs with Docker's default shared memory.
+- 33ee910: Self-hosted: the login page no longer waits up to 3 seconds when the Ollama host does not answer.
+- 92dc543: The routing model picker opens and searches much faster on accounts with many provider connections. Before, it rebuilt the list of enabled connections for every model in the catalog.
+- be89b5d: Fix the dashboard hanging when it is open in more than six tabs over plain HTTP. Tabs now share one live-update connection in browsers with SharedWorker support.
+- 85af6b0: When a dashboard page fails to load, it reloads by itself at most once, then shows an error with a "Try again" button instead of reloading forever. Hovering a sidebar link while offline no longer loses the page.
+- 63be52a: The Playground stays responsive while long answers stream. It used to redraw the whole answer for every token, so a long answer could freeze the page and finish long after the model did.
+- a6a6016: A limit alert email that fails to send is now sent again later, up to two more times, while the limit is still exceeded. Before, one failed try and the alert was lost for the whole period.
+- 44b0ec4: The OpenClaw and Hermes setup instructions now say to connect the main agent only, since its sub-agents use the same connection.
+- 6268206: Keep the gateway running when Postgres restarts. It used to exit when its sign-in connections were closed, and now it reconnects on its own.
+
+## 6.35.4
+
+### Patch Changes
+
+- 7bbc7c1: Recover Claude requests that Anthropic or Bedrock rejects with "The block is bound to a different conversation" after the system prompt, tools or history changed: Manifest resends the request once without the outdated thinking blocks, and keeps doing so for that conversation
+- dca2ec9: `mnfst agent configure --connection <name>` now pins the fallback models to that connection too, not only the first model. Before, a fallback had no connection and ran on the provider's first key.
+- 2788c85: Keep hosted tools such as web search on the Responses API for custom OpenAI-compatible providers when they are required or the only tools available. Warn when optional hosted tools are omitted to keep function calls working on Chat Completions.
+
+## 6.35.3
+
+### Patch Changes
+
+- 4dc9cf6: Keep the thinking trace for Anthropic Messages clients routed to Ollama or OpenRouter reasoning models, which return it as `reasoning` instead of `reasoning_content`
+- ada6541: Keep the status and error type of Anthropic streaming errors (such as `overloaded_error` or `rate_limit_error`) instead of reporting them as a generic 502 `api_error`
+- 17ddb81: Streaming requests now fall back when the provider answers HTTP 200 and its first event is an error (OpenRouter does this when a free model is rate limited). Before, the error was passed to the client and the other models of the route were never tried.
+- 637d64e: Accept OLLAMA_HOST as host:port, with a trailing slash or a /v1 suffix
+- 33c3d3a: Show a loader in place of your connections while a provider page loads, and make the connection page loader match the page it stands for.
+- 610230b: Keep function tools non-strict when a Chat Completions request that omits `strict` is routed to a Responses API model.
+- c8d8033: Send images returned by tools on `/v1/responses` as images instead of base64 text when routing to a Chat Completions-based provider
+
+## 6.35.2
+
+### Patch Changes
+
+- 3927595: Improve dashboard accessibility: keyboard access to table rows, labelled switches, selects and inputs, page landmarks, heading order and announced errors.
+- dd03aca: Remove unused dashboard components and share small helpers (tag comparison, provider display names) instead of keeping copies.
+- 4b21e96: Run independent database reads in parallel on proxy requests and on the connection, filter and list view pages, and skip copying request bodies that carry no inline image.
+- c075d98: Harden a few edge cases: login redirects only accept same-origin paths, Playground history only links to a run the key owns, and custom provider URLs treat more IPv6 private ranges as private.
+- 1eafc00: Split three long modules (request details, key duplication, CLI routing test) into smaller files, with no change in behavior.
+
+## 6.35.1
+
+### Patch Changes
+
+- 3966173: Bedrock discovery now lists the Runtime inference profiles for Claude Opus 5.6, Claude Sonnet 5.6 and GLM 5.4, and routes GLM 5.4 to Bedrock Runtime.
+- 999dd51: Bedrock discovery now lists the `us.` and `global.` Runtime inference profiles of Amazon Ergo 1.0. Chat Completions and Anthropic Messages requests to them stay on Runtime Chat Completions, function tools included, and Manifest never sends them `reasoning_effort: "none"`, which Ergo rejects. On Bedrock Runtime models that reject `none`, a Chat Completions caller's `reasoning_effort: "none"` is now dropped so the model uses its default effort.
+
+## 6.35.0
+
+### Minor Changes
+
+- 7f2f469: Every tag name is a column of the Keys list and the Requests log, and so is the key's platform, each with its own filter. A click on a heading moves its column left or right or hides it, and a "+" heading brings a hidden column back. The arrangement is saved for the whole account, and an agent or the CLI can change it too, rename a heading and reset the list (`mnfst view hide keys workflow`, `manifest_list_view_update` over MCP).
+
+### Patch Changes
+
+- eb13837: Accept the agent key in the `x-api-key` header on the gateway endpoints, so Anthropic SDKs and tools that send it there (the default for `/v1/messages`) authenticate. `Authorization` still wins when both are set.
+- ae16725: Send `CommandCode-Session-Id` for CommandCode proxy and playground requests.
+- 088de88: The custom provider form has a context window field for each model. Saving the form no longer resets a context window set through the API or the CLI back to the models.dev value or 128000.
+- 31c8cc3: Run the fallback chain when a provider answers a Chat Completions request with HTTP 200 but no output and no prompt tokens, or with an error inside the 200 body. A deliberate empty reply still passes through.
+- 9cd4b36: Hovering a model name in the routing model picker, the primary model chip or a fallback now shows the full name and model id, so long names cut off with an ellipsis can be read.
+- df5589f: `GET /v1/models` now gives `auto` a `context_length`: the smallest known context window among the models it can route to for the key. Concrete models carry `context_length` too when their window is known.
+- 391656a: Self-hosted telemetry reports now go out at the same hour every day instead of slipping an hour later each day.
+- 5dbc3eb: Disabling a provider key on a key no longer fails with a 409 when another key of that provider is still enabled there to serve the routes that name no connection, and it is now refused when the disabled key is the last one that could serve them.
+
+## 6.34.2
+
+### Patch Changes
+
+- 011602e: Send `content: null` instead of an empty string on assistant tool-call turns to Amazon Bedrock GPT cross-Region inference profiles on Runtime Chat Completions. With the empty string, GPT-6.1 Terra could answer with an empty completion.
+- 2c6a308: Connect a platform: the gateway URL and the API key each get a named copy button, an "Agent instructions" card copies a fuller text an AI agent can act on (and shows it on request), and the by-hand steps move behind a small "Set up manually" link. A new key opens a "Your key is ready" dialog with the instructions for its platform. The block now lives in the key's Settings only: the Overview of a key with no request links to it.
+- 73b1129: New key dialog: the key name comes first, the optional platform second, and tags, Autofix and logs sit in a closed "Advanced settings" section. One sentence now says what tags are for.
+- f43498e: A key's Settings show its platform as the first row of the Tags section: the name "platform" is fixed and the value is a select. The agent instructions have no platform picker any more: they are written for the platform chosen in that row, or in the New key dialog.
+- 26264e1: Copy buttons now work on a self-hosted install opened over plain HTTP, the keys list opens in list view by default, and a repeated toast no longer stacks.
+- 72e331a: The sidebar no longer shows a "+" next to Keys. A key is created from the "New key" button of the Keys page.
+
+## 6.34.1
+
+### Patch Changes
+
+- 53fbe54: A new provider connection is now enabled only on the key (agent) it was connected for, plus the Playground, instead of on every key. Adding app B's provider key no longer gives app A's routes access to it. Pass `enableForAllAgents: true` to `POST /api/v1/routing/:agentName/providers` (or `all_agents: true` to the `manifest_provider_connect` MCP tool) to enable it on every key. Connections made from the workspace Providers page, from the Playground, with `mnfst provider connect` without `--agent`, custom provider definitions and the managed free provider still go to every key. Existing access is unchanged.
+- 7ec287c: Remove the public error pages endpoints (`/api/v1/public/error-pages*` and the internal `/api/v1/internal/error-pages*` push API) along with the `MANIFEST_PUBLIC_STATS` and `ERROR_PAGE_PUSH_SECRET` settings. The marketing site's error pages are now generated elsewhere, so Manifest no longer stores or serves them. The `public_error_pages` table is left in place.
+
+## 6.34.0
+
+### Minor Changes
+
+- 1a7f875: The dashboard now calls harnesses keys. Old /harnesses and /agents links redirect.
+- 1a7f875: Overview and Requests group and filter by tag.
+- 1a7f875: Keys carry tags, and every request carries its key's tags. Only the key decides which tags, and so which budgets, its requests count against.
+- 1a7f875: Limits can target a tag.
+- 1a7f875: New accounts start with a key named default. Picking a platform is optional and lives in the Connect a platform block of each key.
+- 1a7f875: Every tag has its own page.
+- 1a7f875: Tag keys from the dashboard, the CLI and the MCP server. In the CLI and the MCP server, a provider connection's name is now set with connection.
+
+### Patch Changes
+
+- a8fbfcb: A key's Overview now counts requests that name their model, so a key with traffic no longer shows "No activity yet" and zeroed cards.
+- 1a7f875: Tags: the API refuses a reserved tag name instead of dropping it, tag values named like "hour" or "**none**" keep their own series in grouped charts, and the tag pages, filters, key lists and the Connect a platform block now look like the rest of the dashboard (a key without a platform shows a key icon). The Overview groups by platform, and the Tags filter takes several values per tag and a platform. The Requests tier filter lists only the tiers your requests carry, and marks the complexity tiers of old requests as retired.
+- 8dd6b0c: Tag management fixes: add or remove one tag without replacing the others (`set_tags` / `unset_tags`), forget tag pairs nothing uses, store each tag value in one spelling and refuse invisible characters, keep a tag limit's page reachable, refuse unknown MCP arguments, and say "key" in user-facing errors.
+- 7926e2c: Limits are more accurate and cheaper to check: an hourly block limit counts the current clock hour, thresholds go up to a trillion (whole numbers for tokens), `is_active: "false"` is refused instead of enabling a rule, the limit history shows when a limit resets and the right send time, block checks no longer re-sum the whole period on every request, and the test request reaches the gateway on its own listener instead of the public URL.
+- b582930: Dev seeding (`SEED_DATA=true`) now creates both demo logins on a self-hosted instance, where sign-ups are closed; sign-ups stay closed for everyone else.
+- ccdbd45: Tag and platform analytics: a platform filter on the Overview reads the daily summary instead of every request, platform filters and "By platform" charts run faster, a chart grouped by a tag shows its 20 largest values and sums the rest as "Other", an endpoint that takes no tag or platform filter now says so (the key list no longer ignores one), and the platform no longer counts toward the 20 tags of a filter.
+- 07087dc: Dashboard fixes for keys with many tags: the tag filter scrolls, the chart groups by tag from one "By tag" dropdown, tables and key cards show three tags and a "+N", dialogs keep the keyboard focus, a failed network call says so, the tag page no longer shows zeros while it loads, and a malformed URL shows the not-found page.
+
+## 6.33.0
+
+### Minor Changes
+
+- 1659f70: Subscription connections now also offer the plan models listed on modelparams.dev, with their context window and input types, so a new plan model no longer waits for a Manifest release. The built-in lists still apply; retired, deprecated and blocked models are left out.
+
+### Patch Changes
+
+- 76bde2c: Support Kimi K3.1 Pro (`k3.1-pro`) and K3.1 Pro Highspeed (`k3.1-pro-highspeed`) on the Kimi Coding Plan, with their 1M context window and image and video input.
+- b656a30: Ollama Cloud now receives `reasoning_effort` (set by the caller or as a routing model parameter) instead of having it stripped, so thinking models like Beam can be told to reason less.
+- ed710bc: Patch the Docker image's vulnerabilities: move the runtime to the latest distroless Node 24 build (Node 24.24.0, glibc 2.41-12+deb13u6, OpenSSL 3.5.10) and upgrade minimatch to 11.0.13.
+
+## 6.32.0
+
+### Minor Changes
+
+- ad05ef2: Add `SIGNUPS_ENABLED` to control whether new accounts can register. Self-hosted installs now refuse new sign-ups (email and first-time social login) once the admin account exists; set `SIGNUPS_ENABLED=true` to let anyone who can reach the instance register again. Manifest Cloud stays open.
+
+### Patch Changes
+
+- 78c4595: The self-hosted sign-up survey now carries the install's anonymous telemetry id when telemetry is on, so the team can read the answers next to the install's usage report. With `MANIFEST_TELEMETRY_DISABLED=1` the survey is sent without it.
+- cc8717e: The self-hosted sign-up survey asks for company size as "Just me", 2–10 and 11–100 instead of 1–20 and 21–100, so solo users stand apart from small teams.
+- 19776b1: The anonymous telemetry report of a self-hosted install now also says where it runs (Docker, Kubernetes, Railway…), how many accounts it has, how fast and how its requests end (served, saved by a fallback or Auto-fix, failed), where failures came from (provider, network, setup, limits, the caller's own request) and which features are set up. Still no prompts, model names, emails or keys. Opt out with `MANIFEST_TELEMETRY_DISABLED=1`.
+
+## 6.31.1
+
+### Patch Changes
+
+- 3c5ba66: Discover every Gemini model when connecting with an API key by following the models API pagination
+- 25302f1: A self-hosted install that has not reported yet sends its first anonymous telemetry report one minute after it starts, instead of at a random time in its first 24 hours. The installer writes the telemetry opt-out into `.env` before the first start when run as `MANIFEST_TELEMETRY_DISABLED=1 bash install.sh`.
+
+## 6.31.0
+
+### Minor Changes
+
+- c9860e7: Collect VAT at checkout on the new Stripe account and show "+ tax" next to the Pro price. Existing subscribers move to the new account at the same price and renewal date, with nothing to do.
+- fe6e4a8: Show when a model you route to is deprecated or scheduled for shutdown by its provider. A small tag appears next to the model's name on the Routing page and in the model picker, and the notification bell lists the models a harness still routes to once the shutdown is close or has passed. The data is a public catalogue read with a plain GET that sends nothing about your install; set `MODEL_DEPRECATIONS_DISABLED=true` to turn it off or `MODEL_DEPRECATIONS_URL` to read it from your own mirror.
+
+### Patch Changes
+
+- 0b865cc: Honor the reasoning effort set by Messages clients when forwarding requests to xAI and DeepSeek Chat Completions.
+- 8788039: Honor the reasoning effort set by Messages clients when forwarding requests to MiniMax's Chat Completions API.
+- 1ce7940: Update Node.js and dependencies to address published security advisories in the gateway.
+- 6bd9cc7: Remove the "Autofix is inactive" notifications from the dashboard bell.
+- 02fe80a: Keep requests that select their own model out of the harness overview once the provider call starts, including while they are pending.
+- ffa0d28: Remove the retired `POST /api/v1/waitlist/autofix/claim` and `POST /api/v1/waitlist/pivot/claim` endpoints. Older self-hosted dashboards that still post to them now get a 404.
+
+## 6.30.0
+
+### Minor Changes
+
+- 2670023: Let users manage saved custom providers in workspaces without a harness.
+- 73302a9: Detect llama.cpp runtime context limits and use them in OpenCode setup for local models.
+
+### Patch Changes
+
+- 70567b7: Bump the Claude Code user agent sent to Anthropic subscription endpoints to 2.1.326, since Anthropic now rejects requests from Claude Code older than 2.1.290 with `claude_code_version_too_old`
+- c1f54be: Keep the selected chart tab when opening its information tooltip.
+- 89b541a: Move keyboard focus into Manage connection and restore it when the dialog closes.
+- 1ea70eb: Show one error notification for each failed connection refresh or disconnect and stack notifications.
+- 0f43d00: Keep the Manage connection dialog stable when refreshing models.
+- ce9f73b: Refresh only the selected connection and report when its model refresh fails.
+- 422b110: Show Manifest Request IDs in the Recent Requests table on connection pages.
+- 4956477: Prevent duplicate rename and delete requests when pressing Enter in Manage connection.
+- 5a9a452: Make the connection attempt cards keyboard-accessible links to Requests.
+- 7a01622: Support the `top_k` alias for Gemini 2.5 Flash-Lite on the Gemini Developer API.
+- fc6b487: Rewrite `max_tokens` to `max_completion_tokens` for GPT-6 and later models on OpenAI and Copilot, as already done for o-series and GPT-5, and drop `max_tokens` when a request for these models sends both
+- 8696095: Show saved llama.cpp and LM Studio models in the routing model picker.
+- 0549c94: Show the saved models, status, and provider icon for local llama.cpp and LM Studio connections. Hide older connections with an active replacement and redirect their details links.
+- 6e62116: Preserve OpenAI Fast mode requests from Chat Completions on subscription routes, including account fallback.
+- 174fa8e: Fix the jump when opening the Connect provider dialog.
+- f5c5772: Remove the New badges from the MCP server and CLI sidebar links.
+- bb98ae5: Keep the caller's `reasoning.effort` when a `/v1/responses` request is routed to a Chat Completions provider, forwarded as `reasoning_effort` on routes that support it.
+- 020db36: Routing and provider changes now apply right away on every server instance. Previously a change to a tier's model, fallbacks, provider keys or custom routing could take up to two minutes to show in the dashboard and to reach live requests.
+- c7e9d40: Fix model discovery when connecting llama.cpp or LM Studio from Providers → Local.
+
 ## 6.29.4
 
 ### Patch Changes

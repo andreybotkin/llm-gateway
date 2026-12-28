@@ -1,4 +1,7 @@
 import { INestApplication } from '@nestjs/common';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { AddressInfo } from 'node:net';
 import { DataSource } from 'typeorm';
 import request from 'supertest';
 import {
@@ -12,6 +15,11 @@ import { PricingSyncService } from '../src/database/pricing-sync.service';
 import { ModelPricingCacheService } from '../src/model-prices/model-pricing-cache.service';
 import { RoutingCacheService } from '../src/routing/routing-core/routing-cache.service';
 import { ModelDiscoveryService } from '../src/model-discovery/model-discovery.service';
+import { ProxyMessageRecorder } from '../src/routing/proxy/proxy-message-recorder';
+import {
+  ModelsDevSyncService,
+  type ModelsDevModelEntry,
+} from '../src/database/models-dev-sync.service';
 
 let app: INestApplication;
 let ds: DataSource;
@@ -92,6 +100,123 @@ afterAll(async () => {
 const api = () => request(app.getHttpServer());
 const bearer = (r: request.Test) => r.set('Authorization', `Bearer ${TEST_OTLP_KEY}`);
 
+describe('Harness Overview during the provider attempt lifecycle', () => {
+  const directModel = 'openai/gpt-4o-mini';
+
+  async function expectVisible(id: string, range: string, status: string) {
+    const query = { agent_name: 'test-agent', range };
+    const [overview, requests] = await Promise.all([
+      api().get('/api/v1/overview/details').query(query).set('x-api-key', TEST_API_KEY).expect(200),
+      api().get('/api/v1/messages').query(query).set('x-api-key', TEST_API_KEY).expect(200),
+    ]);
+    expect(requests.body.items).toContainEqual(expect.objectContaining({ id, status }));
+    expect(overview.body.recent_activity.some((row: { id: string }) => row.id === id)).toBe(true);
+  }
+
+  beforeAll(async () => {
+    await app.listen(0, '127.0.0.1');
+  });
+
+  it.each([
+    { model: directModel, outcome: 'success', pendingRange: '24h', terminalRange: '1h' },
+    { model: directModel, outcome: 'failed', pendingRange: '7d', terminalRange: '90d' },
+    { model: directModel, outcome: 'cancelled', pendingRange: '30d', terminalRange: '365d' },
+    { model: 'auto', outcome: 'success', pendingRange: '6h', terminalRange: undefined },
+  ])(
+    'shows $model on the key Overview until $outcome',
+    async ({ model, outcome, pendingRange, terminalRange }) => {
+      let finishUpstream!: () => void;
+      const upstream = new Promise<void>((resolve) => {
+        finishUpstream = resolve;
+      });
+      let attemptReady!: (id: string) => void;
+      const pendingId = new Promise<string>((resolve) => {
+        attemptReady = resolve;
+      });
+      const recorder = app.get(ProxyMessageRecorder);
+      const recordPending = recorder.recordPendingProviderAttempt.bind(recorder);
+      const pending = jest
+        .spyOn(recorder, 'recordPendingProviderAttempt')
+        .mockImplementationOnce(async (ctx, requestId, attempt, start) => {
+          const written = await recordPending(ctx, requestId, attempt, start);
+          attemptReady(requestId);
+          return written;
+        });
+      const fetchOriginal = global.fetch;
+      const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (url, init) => {
+        if (url !== 'https://api.openai.com/v1/chat/completions') return fetchOriginal(url, init);
+        if (outcome === 'cancelled' && init?.signal) {
+          init.signal.throwIfAborted();
+          await once(init.signal, 'abort');
+          init.signal.throwIfAborted();
+        }
+        await upstream;
+        init?.signal?.throwIfAborted();
+        if (outcome === 'failed') {
+          return Response.json(
+            { error: { message: 'Provider rejected request' } },
+            { status: 400 },
+          );
+        }
+        return Response.json({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
+        });
+      });
+
+      const client = new AbortController();
+      const { port } = app.getHttpServer().address() as AddressInfo;
+      const completion = fetchOriginal(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TEST_OTLP_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          messages: [{ role: 'user', content: 'ping' }],
+        }),
+        signal: client.signal,
+      });
+      try {
+        const id = await Promise.race([
+          pendingId,
+          completion.then(({ status }) => {
+            throw new Error(`Proxy finished early: HTTP ${status}`);
+          }),
+        ]);
+        await expectVisible(id, pendingRange, 'pending');
+
+        if (outcome === 'cancelled') {
+          client.abort();
+          await expect(completion).rejects.toHaveProperty('name', 'AbortError');
+        } else {
+          finishUpstream();
+          expect((await completion).status).toBe(outcome === 'success' ? 200 : 400);
+        }
+        if (terminalRange) {
+          // Terminal writers run after the HTTP client has received its result.
+          let row: { status: string; routing_reason: string | null } | undefined;
+          for (let attempt = 0; attempt < 100; attempt++) {
+            [row] = await ds.query(
+              'SELECT status, routing_reason FROM agent_messages WHERE request_id = $1',
+              [id],
+            );
+            if (row?.status === outcome) break;
+            await delay(10);
+          }
+          expect(row).toEqual({ status: outcome, routing_reason: 'direct' });
+          await expectVisible(id, terminalRange, outcome);
+        }
+      } finally {
+        if (outcome === 'cancelled') client.abort();
+        finishUpstream();
+        await completion.catch(() => undefined);
+        pending.mockRestore();
+        fetchSpy.mockRestore();
+      }
+    },
+  );
+});
+
 describe('Proxy E2E — /v1/models', () => {
   it('rejects unauthenticated requests with HTTP 401', async () => {
     const res = await api().get('/v1/models').expect(401);
@@ -100,16 +225,70 @@ describe('Proxy E2E — /v1/models', () => {
     expect(res.body.error.message).toContain('Missing the Authorization header');
   });
 
-  it('lists the authenticated agent models using the OpenAI-compatible shape', async () => {
-    const res = await bearer(api().get('/v1/models')).expect(200);
+  it('accepts the agent key in the x-api-key header', async () => {
+    const res = await api().get('/v1/models').set('x-api-key', TEST_OTLP_KEY).expect(200);
 
-    expect(res.body).toEqual({
-      object: 'list',
-      data: [
-        { id: 'auto', object: 'model', created: 0, owned_by: 'manifest' },
-        { id: 'openai/gpt-4o-mini', object: 'model', created: 0, owned_by: 'openai' },
-      ],
-    });
+    expect(res.body.object).toBe('list');
+  });
+
+  it('lists the authenticated agent models using the OpenAI-compatible shape', async () => {
+    // The models.dev catalogue loads from the network in the background, so pin
+    // its answer: the seeded model has no stated window of its own, and a value
+    // no default uses proves both entries read models.dev, auto as the floor.
+    const lookup = jest
+      .spyOn(app.get(ModelsDevSyncService), 'lookupModelCapabilities')
+      .mockImplementation((provider, model) =>
+        provider === 'openai' && model === 'gpt-4o-mini'
+          ? ({ contextWindow: 111000 } as ModelsDevModelEntry)
+          : null,
+      );
+    try {
+      const res = await bearer(api().get('/v1/models')).expect(200);
+
+      expect(res.body).toEqual({
+        object: 'list',
+        data: [
+          { id: 'auto', object: 'model', created: 0, owned_by: 'manifest', context_length: 111000 },
+          {
+            id: 'openai/gpt-4o-mini',
+            object: 'model',
+            created: 0,
+            owned_by: 'openai',
+            context_length: 111000,
+          },
+        ],
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+});
+
+describe('Proxy E2E — /v1/messages', () => {
+  it('rejects a request without a key with HTTP 401', async () => {
+    const res = await api().post('/v1/messages').send({}).expect(401);
+
+    expect(res.body.error.message).toContain('x-api-key');
+  });
+
+  it('authenticates the x-api-key header and never records its value', async () => {
+    const marker = `x-api-key-${Date.now()}`;
+    const res = await api()
+      .post('/v1/messages')
+      .set('x-api-key', TEST_OTLP_KEY)
+      .set('x-test-marker', marker)
+      .send({})
+      .expect(400);
+
+    expect(res.body.error.message).toContain('messages');
+    // simple-json column: stored as text, so match the marker as a substring.
+    const rows: { request_headers: string }[] = await ds.query(
+      `SELECT request_headers FROM requests WHERE request_headers LIKE $1`,
+      [`%${marker}%`],
+    );
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0].request_headers)).not.toHaveProperty('x-api-key');
+    expect(rows[0].request_headers).not.toContain(TEST_OTLP_KEY);
   });
 });
 

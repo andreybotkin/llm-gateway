@@ -95,7 +95,7 @@ const Discovery: Component = () => {
   };
 
   return (
-    <div class="auth-layout">
+    <div class="auth-layout" role="main">
       <Title>Welcome - Manifest</Title>
       <Meta name="description" content="Tell us a little about how you use Manifest." />
       <Show when={!checking()} fallback={<div class="auth-header__subtitle">Loading...</div>}>
@@ -122,6 +122,7 @@ const Discovery: Component = () => {
                 to learn about your experience and get your feedback. No newsletters or marketing
                 emails.
               </p>
+              <p>When this install sends its anonymous usage report, we link your answers to it.</p>
             </div>
           </aside>
           <div class="discovery-card__form">

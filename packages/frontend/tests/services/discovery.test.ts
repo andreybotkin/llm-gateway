@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   COMPANY_SIZE_OPTIONS,
@@ -37,8 +38,9 @@ describe('discovery service', () => {
     ]);
     expect(COMPANY_SIZE_OPTIONS.map((o) => o.label)).toEqual([
       "I'm not using Manifest for work",
-      '1–20',
-      '21–100',
+      'Just me',
+      '2–10',
+      '11–100',
       '101–500',
       '501–1,000',
       '1,000+',

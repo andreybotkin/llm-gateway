@@ -1,5 +1,6 @@
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
+import { normalizeProviderName } from 'manifest-shared';
 import {
   createEffect,
   createMemo,
@@ -27,6 +28,7 @@ import { renameProviderKey } from '../../services/api/routing.js';
 import type { AuthType, CustomProviderData, RoutingProvider } from '../../services/api.js';
 import type { CustomProviderPrefill, ProviderDeepLink } from '../../services/routing-params.js';
 import { PROVIDERS, subscriptionCatalog, type ProviderDef } from '../../services/providers.js';
+import { providerDisplayName } from '../../services/provider-utils.js';
 import {
   customProviderColor,
   formatCost,
@@ -36,8 +38,14 @@ import {
 import InfoTooltip from '../../components/InfoTooltip.jsx';
 import { providerIcon } from '../../components/ProviderIcon.jsx';
 import { toast } from '../../services/toast-store.js';
+import ProviderConnectionsSkeleton from '../../components/ProviderConnectionsSkeleton.jsx';
 import ProviderSelectModal from '../../components/ProviderSelectModal.jsx';
 import CustomProviderForm from '../../components/CustomProviderForm.jsx';
+import {
+  enableOnEveryKey,
+  newlyActiveConnections,
+  trackActiveConnections,
+} from '../../services/connection-access.js';
 import Sparkline from '../../components/Sparkline.jsx';
 import {
   attemptSuccessRate,
@@ -130,21 +138,6 @@ const providerListForKind = (
 
 const standardProviderName = (providerId: string): string | null =>
   PROVIDERS.find((provider) => provider.id === providerId)?.name ?? null;
-
-const customProviderName = (
-  providerId: string,
-  customProviders: readonly CustomProviderData[],
-): string | null => {
-  if (!providerId.startsWith('custom:')) return null;
-  const id = providerId.slice('custom:'.length);
-  return customProviders.find((provider) => provider.id === id)?.name ?? null;
-};
-
-const providerDisplayName = (
-  providerId: string,
-  customProviders: readonly CustomProviderData[],
-): string =>
-  customProviderName(providerId, customProviders) ?? standardProviderName(providerId) ?? providerId;
 
 /** Shimmer placeholder shown in usage cells while the usage fetch is in flight. */
 const UsageShimmer: Component<{ width?: number }> = (props) => (
@@ -313,6 +306,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
     }
   });
 
+  // First load only: a refetch keeps the list on screen (config() stays defined).
+  const configLoading = () => config.loading && config() === undefined;
+
   // USAGE resource — the expensive 30d aggregation, fetched independently. Its
   // source includes the SSE ping signals so coalesced message activity
   // (analyticsPing) or a provider connect/disconnect/rename (routingPing)
@@ -357,13 +353,16 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
   });
 
   const firstAgentName = () => agents()?.[0]?.agent_name ?? '';
+  const activeConnections = trackActiveConnections();
 
   const [modalProviders, { refetch: refetchModalProviders }] = createResource(
     () => firstAgentName(),
     async (agentName): Promise<RoutingProvider[]> => {
       if (!agentName) return [];
       try {
-        return await getAgentProviders(agentName);
+        const rows = await getAgentProviders(agentName);
+        activeConnections.observe(rows);
+        return rows;
       } catch {
         return [];
       }
@@ -392,6 +391,31 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
   const hasUsage = (summary: TenantProviderSummary) =>
     summary.consumption_tokens > 0 || summary.consumption_messages > 0;
 
+  const connectionProviderName = (summary: TenantProviderSummary) =>
+    summary.display_name ?? providerDisplayName(summary.provider, customProviders() ?? []);
+
+  const localServerTileId = (summary: TenantProviderSummary) => {
+    if (summary.auth_type !== 'local' || !summary.provider.startsWith('custom:')) return undefined;
+    const normalizedName = normalizeProviderName(connectionProviderName(summary));
+    return PROVIDERS.find(
+      (provider) =>
+        provider.defaultLocalPort && normalizeProviderName(provider.name) === normalizedName,
+    )?.id;
+  };
+
+  const activeLocalServers = createMemo(() => {
+    const providers = new Map<string, TenantProviderSummary[]>();
+    for (const summary of connectedSummaries()) {
+      const id = localServerTileId(summary);
+      if (id && summary.connections.some((connection) => connection.is_active)) {
+        const matches = providers.get(id) ?? [];
+        matches.push(summary);
+        providers.set(id, matches);
+      }
+    }
+    return providers;
+  });
+
   const connectedRows = () => {
     const rows: Array<{
       summary: TenantProviderSummary;
@@ -400,36 +424,40 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
     }> = [];
     for (const summary of connectedSummaries()) {
       for (const connection of summary.connections) {
-        if (!connection.is_active && props.kind !== 'subscriptions' && !hasUsage(summary)) continue;
+        if (!connection.is_active) {
+          // A saved local server replaces the retired built-in row. Its history
+          // still contributes to the page totals through connectedSummaries.
+          if (activeLocalServers().has(summary.provider)) continue;
+          if (props.kind !== 'subscriptions' && !hasUsage(summary)) continue;
+        }
         rows.push({
           summary,
           connection,
-          name: providerDisplayName(summary.provider, customProviders() ?? []),
+          name: connectionProviderName(summary),
         });
       }
     }
     return rows;
   };
 
-  const connectedByProvider = () => {
-    const map = new Map<string, TenantProviderSummary>();
-    for (const summary of connectedSummaries()) map.set(summary.provider, summary);
-    return map;
-  };
-
-  const catalogProviders = () =>
-    providerListForKind(
-      props.kind,
-      (providerId) =>
-        connectedByProvider()
-          .get(providerId)
-          ?.connections.some((connection) => connection.is_active) ?? false,
-    );
+  const activeConnectionsByProvider = createMemo(() => {
+    const counts = new Map<string, number>();
+    for (const summary of connectedSummaries()) {
+      const providerId = localServerTileId(summary) ?? summary.provider;
+      const count = summary.connections.filter((connection) => connection.is_active).length;
+      counts.set(providerId, (counts.get(providerId) ?? 0) + count);
+    }
+    return counts;
+  });
 
   const activeConnectionCount = (providerId: string) =>
-    connectedByProvider()
-      .get(providerId)
-      ?.connections.filter((connection) => connection.is_active).length ?? 0;
+    activeConnectionsByProvider().get(providerId) ?? 0;
+
+  const catalogProviders = () =>
+    providerListForKind(props.kind, (providerId) => activeConnectionCount(providerId) > 0);
+
+  const catalogActionLabel = (provider: ProviderDef) =>
+    activeLocalServers().has(provider.id) ? 'Edit' : copy().addLabel;
 
   const totalApiCost = createMemo(() =>
     connectedSummaries().reduce((sum, summary) => sum + summary.consumption_cost, 0),
@@ -499,6 +527,15 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
     setShowModal(true);
   };
 
+  const openCatalogProvider = (providerId: string) => {
+    const matches = activeLocalServers().get(providerId) ?? [];
+    const canonicalName = standardProviderName(providerId)?.toLowerCase();
+    const saved =
+      matches.find((summary) => connectionProviderName(summary).toLowerCase() === canonicalName) ??
+      matches.slice().sort((a, b) => a.provider.localeCompare(b.provider))[0];
+    openModal(saved?.provider ?? providerId);
+  };
+
   // Deep-link support: visiting a provider page with ?add=true auto-opens the
   // connect modal so onboarding surfaces can route a user straight into adding
   // a provider. React on every navigation (not just initial mount) and clear the
@@ -530,11 +567,16 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
   };
 
   const handleModalUpdate = async () => {
+    const before = activeConnections.current();
     await Promise.all([
       refetchModalProviders(),
       refetchGlobalProviders(),
       refetchCustomProviders(),
     ]);
+    // This page connects through the first key, which alone would get the new
+    // connection: give it to every key, as a workspace-level connect should.
+    const added = newlyActiveConnections(before, activeConnections.current());
+    if (added.length > 0) await enableOnEveryKey(added);
   };
 
   return (
@@ -565,6 +607,13 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
           </button>
         </Show>
       </div>
+
+      <Show when={configLoading()}>
+        <ProviderConnectionsSkeleton
+          heading={copy().connectedHeading}
+          metricHeading={copy().rowMetricHeading}
+        />
+      </Show>
 
       <Show when={connectedRows().length > 0}>
         <div
@@ -614,9 +663,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
       </Show>
 
       <Show when={connectedRows().length > 0}>
-        <h3 style="font-size: var(--font-size-base); font-weight: 600; color: hsl(var(--foreground)); margin-bottom: 12px;">
+        <h2 style="font-size: var(--font-size-base); font-weight: 600; color: hsl(var(--foreground)); margin-bottom: 12px;">
           {copy().connectedHeading}
-        </h3>
+        </h2>
         <div
           class="panel connections-panel"
           classList={{ 'connections-panel--collapsed': connectionsCollapsed() }}
@@ -648,7 +697,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                       <InfoTooltip text={CONNECTION_SUCCESS_RATE_TOOLTIP_30D} />
                     </th>
                     <th>Last used</th>
-                    <th />
+                    <th>
+                      <span class="sr-only">Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -668,9 +719,17 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                       >
                         <td>
                           <span style="display: flex; align-items: center; gap: 10px;">
-                            <ProviderMark providerId={row.summary.provider} name={row.name} />
+                            <ProviderMark
+                              providerId={localServerTileId(row.summary) ?? row.summary.provider}
+                              name={row.name}
+                            />
                             <span style="font-weight: 500;">{row.name}</span>
-                            <Show when={row.summary.provider.startsWith('custom:')}>
+                            <Show
+                              when={
+                                !localServerTileId(row.summary) &&
+                                row.summary.provider.startsWith('custom:')
+                              }
+                            >
                               <span style="display: inline-flex; padding: 1px 6px; border-radius: var(--radius-sm); border: 1px solid hsl(var(--border)); font-size: var(--font-size-xs); color: hsl(var(--muted-foreground));">
                                 Custom
                               </span>
@@ -714,6 +773,11 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                             <div style="display: flex; align-items: center; gap: 6px;">
                               <input
                                 type="text"
+                                aria-label="Connection name"
+                                aria-invalid={renameError() ? 'true' : undefined}
+                                aria-describedby={
+                                  renameError() ? 'conn-row-rename-error' : undefined
+                                }
                                 class={`provider-detail__input${renameError() ? ' provider-detail__input--error' : ''}`}
                                 value={renameValue()}
                                 onInput={(e) => {
@@ -757,7 +821,11 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                               </button>
                             </div>
                             <Show when={renameError()}>
-                              <div style="color: hsl(var(--destructive)); font-size: var(--font-size-xs); margin-top: 2px;">
+                              <div
+                                id="conn-row-rename-error"
+                                role="alert"
+                                style="color: hsl(var(--destructive)); font-size: var(--font-size-xs); margin-top: 2px;"
+                              >
                                 {renameError()}
                               </div>
                             </Show>
@@ -882,9 +950,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
       </Show>
 
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;">
-        <h3 style="font-size: var(--font-size-base); font-weight: 600; color: hsl(var(--foreground)); margin: 0;">
+        <h2 style="font-size: var(--font-size-base); font-weight: 600; color: hsl(var(--foreground)); margin: 0;">
           {copy().supportedHeading}
-        </h3>
+        </h2>
         <div class="panel__tabs" role="tablist" style="height: 30px;">
           <button
             role="tab"
@@ -917,7 +985,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
             <thead>
               <tr>
                 <th>Provider</th>
-                <th />
+                <th>
+                  <span class="sr-only">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -952,9 +1022,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                             class="btn btn--outline btn--sm"
                             disabled={!firstAgentName()}
                             style="white-space: nowrap;"
-                            onClick={() => openModal(provider.id)}
+                            onClick={() => openCatalogProvider(provider.id)}
                           >
-                            {copy().addLabel}
+                            {catalogActionLabel(provider)}
                           </button>
                         </span>
                       </td>
@@ -1004,9 +1074,9 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                       class="btn btn--outline btn--sm"
                       disabled={!firstAgentName()}
                       style="font-size: var(--font-size-xs); white-space: nowrap;"
-                      onClick={() => openModal(provider.id)}
+                      onClick={() => openCatalogProvider(provider.id)}
                     >
-                      {copy().addLabel}
+                      {catalogActionLabel(provider)}
                     </button>
                   </div>
                 </div>

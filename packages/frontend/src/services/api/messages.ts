@@ -1,5 +1,6 @@
 import { fetchJson, fetchMutate, type FetchJsonOptions } from './core.js';
-import type { AutofixStatus } from 'manifest-shared';
+import type { AutofixStatus, TagFilters, Tags } from 'manifest-shared';
+import { tagFilterParams } from '../tag-filters.js';
 
 /** A deterministic edit Phoenix applied to heal a request. */
 export interface AutofixOperation {
@@ -36,6 +37,8 @@ export interface MessageDetailResponse {
     id: string;
     timestamp: string;
     agent_name: string | null;
+    /** The tags the request carried: its key's tags at send time. */
+    tags?: Tags;
     model: string | null;
     status: string;
     autofix_status: AutofixStatus | null;
@@ -127,7 +130,7 @@ export interface MessageDetailResponse {
   };
 }
 
-export interface MessageListParams extends Record<string, string | undefined> {
+export interface MessageListParams extends Record<string, string | string[] | undefined> {
   range?: string;
   provider?: string;
   /** Comma-separated tenant_providers ids (connection filter). */
@@ -158,16 +161,18 @@ export function getMessages(params: MessageListParams = {}, options?: FetchJsonO
 }
 
 /** The five latest requests for the dashboard panel, without the log's count and filter facets. */
-export function getRecentRequests(range = '24h') {
+export function getRecentRequests(range = '24h', tagFilters?: TagFilters) {
   return fetchJson('/messages', {
     range,
     limit: '5',
     include_total: 'false',
     include_filter_options: 'false',
     exclude_playground: 'true',
+    ...tagFilterParams(tagFilters),
   });
 }
 
+/** The exact total for these filters, without any row. */
 export function getMessageCount(
   params: Omit<
     MessageListParams,
@@ -176,10 +181,8 @@ export function getMessageCount(
 ) {
   return fetchJson('/messages', {
     ...params,
-    limit: '1',
-    include_total: 'true',
+    count_only: 'true',
     cache_total: 'true',
-    include_filter_options: 'false',
   });
 }
 
@@ -188,8 +191,9 @@ export function getMessageFilterOptions(
     range?: string;
     agent_name?: string;
   } = {},
+  tagFilters?: TagFilters,
 ) {
-  return fetchJson('/messages/filter-options', params);
+  return fetchJson('/messages/filter-options', { ...params, ...tagFilterParams(tagFilters) });
 }
 
 export function getMessageDetails(id: string) {

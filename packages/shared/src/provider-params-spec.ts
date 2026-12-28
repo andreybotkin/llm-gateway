@@ -37,9 +37,7 @@ export interface ParamApplicabilityCondition {
  * Keep this in sync with docs/model-parameters-schema.md.
  */
 export type ParamApplicabilityValue =
-  | JsonPrimitive
-  | readonly JsonPrimitive[]
-  | ParamApplicabilityCondition;
+  JsonPrimitive | readonly JsonPrimitive[] | ParamApplicabilityCondition;
 
 export type ParamApplicabilityMatch = Record<string, ParamApplicabilityValue>;
 export type ParamApplicabilityRule = ParamApplicabilityMatch | readonly ParamApplicabilityMatch[];
@@ -75,6 +73,13 @@ export interface ProviderModelParamSpec {
   authType: AuthType;
   model: string;
   capabilities?: readonly ModelCapability[];
+  /** The id the host expects in the request, when it differs from `model`. */
+  wireId?: string;
+  status?: 'active' | 'deprecated' | 'retired';
+  /** Maximum context window in tokens, as documented for this host and auth type. */
+  contextWindow?: number;
+  inputModalities?: readonly ModelModality[];
+  outputModalities?: readonly ModelModality[];
   params: readonly ModelParamDefinition[];
 }
 
@@ -127,6 +132,51 @@ function paramLookupIdentity(
   return { providerId: resolved.provider, authType: 'api_key', model: resolved.model };
 }
 
+interface RouteIndex {
+  bySlug: Map<string, ProviderModelParamSpec>;
+  byWireId: Map<string, ProviderModelParamSpec>;
+}
+
+// Listing the models of a provider looks every one of them up, so the catalog is
+// indexed once instead of scanned each time. A refreshed catalog is a new array,
+// which gets its own index.
+const catalogIndexes = new WeakMap<ProviderParamSpecCatalog, Map<string, RouteIndex>>();
+
+function routeKey(providerId: string, authType: AuthType): string {
+  return `${authType}:${normalizeProviderParamProviderId(providerId)}`;
+}
+
+function indexCatalog(catalog: ProviderParamSpecCatalog): Map<string, RouteIndex> {
+  const known = catalogIndexes.get(catalog);
+  if (known) return known;
+  const index = new Map<string, RouteIndex>();
+  for (const spec of catalog) {
+    const key = routeKey(spec.provider, spec.authType);
+    let route = index.get(key);
+    if (!route) index.set(key, (route = { bySlug: new Map(), byWireId: new Map() }));
+    // The first entry wins, as in the catalog order.
+    if (!route.bySlug.has(spec.model)) route.bySlug.set(spec.model, spec);
+    if (spec.wireId && !route.byWireId.has(spec.wireId)) route.byWireId.set(spec.wireId, spec);
+  }
+  catalogIndexes.set(catalog, index);
+  return index;
+}
+
+/**
+ * The catalog entry for a route. The model matches the entry's slug first, then
+ * its `wireId`, the id the host expects on the wire (the Kimi Coding Plan
+ * routes `k3.1-pro`, whose entry is `kimi-k3.1-pro`).
+ */
+function findCatalogEntry(
+  catalog: ProviderParamSpecCatalog,
+  providerId: string,
+  authType: AuthType,
+  model: string,
+): ProviderModelParamSpec | undefined {
+  const route = indexCatalog(catalog).get(routeKey(providerId, authType));
+  return route?.bySlug.get(model) ?? route?.byWireId.get(model);
+}
+
 export function getProviderParamSpecs(
   catalog: ProviderParamSpecCatalog,
   providerId: string | undefined,
@@ -135,13 +185,7 @@ export function getProviderParamSpecs(
 ): readonly ProviderParamSpec[] {
   const id = paramLookupIdentity(providerId, authType, model);
   if (!id.providerId || !id.authType || !id.model) return [];
-  const provider = normalizeProviderParamProviderId(id.providerId);
-  const entry = catalog.find(
-    (spec) =>
-      normalizeProviderParamProviderId(spec.provider) === provider &&
-      spec.authType === id.authType &&
-      spec.model === id.model,
-  );
+  const entry = findCatalogEntry(catalog, id.providerId, id.authType, id.model);
   if (!entry) return [];
   return entry.params
     .map((param) => {
@@ -164,13 +208,7 @@ export function getProviderModelCapabilities(
 ): readonly ModelCapability[] | null {
   const id = paramLookupIdentity(providerId, authType, model);
   if (!id.providerId || !id.authType || !id.model) return null;
-  const provider = normalizeProviderParamProviderId(id.providerId);
-  const entry = catalog.find(
-    (spec) =>
-      normalizeProviderParamProviderId(spec.provider) === provider &&
-      spec.authType === id.authType &&
-      spec.model === id.model,
-  );
+  const entry = findCatalogEntry(catalog, id.providerId, id.authType, id.model);
   return entry?.capabilities ?? null;
 }
 

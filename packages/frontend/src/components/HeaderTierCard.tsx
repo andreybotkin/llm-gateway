@@ -26,13 +26,16 @@ import {
 } from '../services/routing-utils.js';
 import { customProviderColor, formatPerRequestCost } from '../services/formatters.js';
 import { PROVIDERS } from '../services/providers.js';
+import { providerDisplayName } from '../services/provider-utils.js';
 import FallbackList from './FallbackList.js';
 import ModelParamsAffordance from './ModelParamsAffordance.jsx';
 import ModelPickerModal from './ModelPickerModal.js';
 import HeaderTierSnippetModal from './HeaderTierSnippetModal.js';
 import RouteKeyChip from './RouteKeyChip.js';
+import ModelDeprecationTag from './ModelDeprecationTag.jsx';
 import KeyPickerModal from './KeyPickerModal.js';
 import { toast } from '../services/toast-store.js';
+import { modelNameTitle } from '../services/model-name-title.js';
 import { modelParamsScopeForHeaderTier } from 'manifest-shared';
 
 function providerIdForModel(model: string, apiModels: AvailableModel[]): string | undefined {
@@ -49,15 +52,6 @@ function providerIdForModel(model: string, apiModels: AvailableModel[]): string 
   const prefix = inferProviderFromModel(model);
   if (prefix && PROVIDERS.find((p) => p.id === prefix)) return prefix;
   return undefined;
-}
-
-function providerDisplayName(providerId: string, customProviders: CustomProviderData[]): string {
-  if (providerId.startsWith('custom:')) {
-    const id = providerId.slice('custom:'.length);
-    const cp = customProviders.find((p) => p.id === id);
-    if (cp) return cp.name;
-  }
-  return PROVIDERS.find((p) => p.id === providerId)?.name ?? providerId;
 }
 
 interface Props {
@@ -430,7 +424,17 @@ const HeaderTierCard: Component<Props> = (props) => {
                       );
                     })()}
                   </Show>
-                  <span class="routing-card__main">{modelLabel() || modelName()}</span>
+                  <span
+                    class="routing-card__main"
+                    title={modelNameTitle(
+                      modelLabel() || modelName(),
+                      modelName(),
+                      primarySkipped() ? 'Skipped while Stream mode is active' : null,
+                    )}
+                  >
+                    {modelLabel() || modelName()}
+                  </span>
+                  <ModelDeprecationTag provider={providerId()} model={modelName()} />
                 </div>
                 <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0;">
                   <Show when={primaryKeys().length > 1}>

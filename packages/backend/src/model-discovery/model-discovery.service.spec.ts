@@ -240,6 +240,60 @@ describe('ModelDiscoveryService', () => {
       expect(provider.cached_models).toEqual(result);
     });
 
+    it('adds the subscription models modelparams.dev lists, minus blocklisted ids', async () => {
+      fetcher.fetch.mockResolvedValue([makeModel({ id: 'gpt-5.5' })]);
+      const listSubscriptionModels = jest
+        .fn()
+        .mockReturnValue([
+          { id: 'gpt-7-nova', contextWindow: 640000, inputModalities: ['text', 'image'] },
+          { id: 'gpt-5.2' },
+        ]);
+      const withCatalog = new ModelDiscoveryService(
+        providerRepo as never,
+        customProviderRepo as never,
+        fetcher as unknown as ProviderModelFetcherService,
+        mockPricingSync as never,
+        mockModelsDevSync as never,
+        mockModelRegistry as unknown as ProviderModelRegistryService,
+        mockCopilotTokenService as never,
+        null,
+        { listSubscriptionModels } as never,
+      );
+
+      const result = await withCatalog.discoverModels(makeProvider({ auth_type: 'subscription' }));
+      const ids = result.map((model) => model.id);
+
+      expect(listSubscriptionModels).toHaveBeenCalledWith('openai');
+      expect(ids).toContain('gpt-7-nova');
+      expect(ids).not.toContain('gpt-5.2');
+      expect(result.find((model) => model.id === 'gpt-7-nova')).toMatchObject({
+        contextWindow: 640000,
+        contextWindowSource: 'provider',
+        inputModalities: ['text', 'image'],
+      });
+    });
+
+    it('uses catalog subscription models in the curated fallback when discovery is empty', async () => {
+      fetcher.fetch.mockResolvedValue([]);
+      const withCatalog = new ModelDiscoveryService(
+        providerRepo as never,
+        customProviderRepo as never,
+        fetcher as unknown as ProviderModelFetcherService,
+        mockPricingSync as never,
+        mockModelsDevSync as never,
+        mockModelRegistry as unknown as ProviderModelRegistryService,
+        mockCopilotTokenService as never,
+        null,
+        { listSubscriptionModels: () => [{ id: 'k4' }] } as never,
+      );
+
+      const result = await withCatalog.discoverModels(
+        makeProvider({ provider: 'moonshot', auth_type: 'subscription' }),
+      );
+
+      expect(result.map((model) => model.id)).toContain('k4');
+    });
+
     it('should return [] when decrypt fails', async () => {
       mockDecrypt.mockImplementation(() => {
         throw new Error('bad key');
@@ -650,6 +704,31 @@ describe('ModelDiscoveryService', () => {
 
   /* ── discoverAllForAgent ── */
 
+  it('reports empty discovery during a connection refresh without overwriting cached models', async () => {
+    const cachedModels = [makeModel({ id: 'previous-model' })];
+    const provider = makeProvider({ provider: 'openai', cached_models: cachedModels });
+    fetcher.fetch.mockResolvedValue([]);
+
+    await expect(service.discoverModels(provider, { requireFreshModels: true })).rejects.toThrow(
+      'Discovery returned no usable models',
+    );
+    expect(provider.cached_models).toEqual([makeModel({ id: 'previous-model' })]);
+    expect(providerRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed Copilot token exchange during a connection refresh', async () => {
+    const provider = makeProvider({ provider: 'copilot', auth_type: 'subscription' });
+    mockCopilotTokenService.getCopilotToken.mockRejectedValueOnce(
+      new Error('Token exchange failed'),
+    );
+
+    await expect(service.discoverModels(provider, { requireFreshModels: true })).rejects.toThrow(
+      'Token exchange failed',
+    );
+    expect(fetcher.fetch).not.toHaveBeenCalled();
+    expect(providerRepo.save).not.toHaveBeenCalled();
+  });
+
   describe('discoverAllForAgent', () => {
     it('should discover models for all active non-custom providers', async () => {
       const providers = [
@@ -1057,12 +1136,19 @@ describe('ModelDiscoveryService', () => {
         }),
       ];
       providerRepo.find.mockResolvedValue(providers);
-      customProviderRepo.find.mockResolvedValue([makeCustomProvider()]);
+      customProviderRepo.find.mockResolvedValue([
+        makeCustomProvider({
+          models: [
+            { model_name: 'inkling', context_window: 1048576, runtime_context_window: 4096 },
+          ],
+        }),
+      ]);
 
       const result = await service.getModelsForAgent('agent-1');
 
       expect(result).toHaveLength(1);
       expect(result[0].authType).toBe('local');
+      expect(result[0]).toMatchObject({ contextWindow: 4096, contextWindowSource: 'runtime' });
     });
 
     it('should deduplicate duplicate models for the same provider and auth type', async () => {

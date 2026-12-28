@@ -27,6 +27,26 @@ describe('routing API client (additional coverage)', () => {
     routing.invalidateCustomProvidersCache();
   });
 
+  it('uses workspace endpoints to manage a custom provider without a key', async () => {
+    const fetchMock = setupFetch([]);
+    await routing.getCustomProviders('');
+    await routing.probeCustomProvider('', 'https://provider.example', undefined, 'openai');
+    await routing.updateCustomProvider('', 'cp-1', { name: 'Renamed' });
+    await routing.deleteCustomProvider('', 'cp-1');
+
+    expect(
+      fetchMock.mock.calls.map(([url, init]) => [
+        new URL(url, window.location.origin).pathname,
+        init?.method ?? 'GET',
+      ]),
+    ).toEqual([
+      ['/api/v1/providers/custom-providers', 'GET'],
+      ['/api/v1/providers/custom-providers/probe', 'POST'],
+      ['/api/v1/providers/custom-providers/cp-1', 'PUT'],
+      ['/api/v1/providers/custom-providers/cp-1', 'DELETE'],
+    ]);
+  });
+
   it('getRoutingStatus GETs the status endpoint', async () => {
     const fetchMock = setupFetch({ enabled: true, reason: null });
     const out = await routing.getRoutingStatus('demo');
@@ -476,6 +496,14 @@ describe('routing API client (additional coverage)', () => {
     expect(fetchMock.mock.calls[0][0]).toMatch(/\/api\/v1\/providers\/openai$/);
   });
 
+  it('enableConnectionForAllKeys POSTs the tenant-level all-keys grant', async () => {
+    const fetchMock = setupFetch({ ok: true });
+    await routing.enableConnectionForAllKeys('conn 1');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain('/api/v1/providers/connections/conn%201/enable-all-agents');
+    expect(init.method).toBe('POST');
+  });
+
   it('renameConnection PATCHes the tenant-level key label', async () => {
     const fetchMock = setupFetch({ id: 'p1', label: 'New', priority: 0 });
     await routing.renameConnection('openai', 'Old key', 'New', 'subscription');
@@ -491,11 +519,11 @@ describe('routing API client (additional coverage)', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ newLabel: 'New' });
   });
 
-  it('refreshConnectionModels POSTs the tenant-level refresh', async () => {
+  it('refreshConnectionModels POSTs the connection refresh', async () => {
     const fetchMock = setupFetch({ ok: true });
-    await routing.refreshConnectionModels();
+    await routing.refreshConnectionModels('connection-1');
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain('/api/v1/providers/refresh-models');
+    expect(url).toBe('/api/v1/providers/connections/connection-1/refresh-models');
     expect(init.method).toBe('POST');
   });
 });

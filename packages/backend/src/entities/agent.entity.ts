@@ -1,7 +1,9 @@
 import { Entity, Column, PrimaryColumn, ManyToOne, JoinColumn, OneToOne, Index } from 'typeorm';
+import type { Relation } from 'typeorm';
 import { Tenant } from './tenant.entity';
 import { AgentApiKey } from './agent-api-key.entity';
 import { timestampType, timestampDefault } from '../common/utils/postgres-sql';
+import type { Tags } from 'manifest-shared';
 
 @Entity('agents')
 @Index(['tenant_id', 'name'], { unique: true, where: '"deleted_at" IS NULL' })
@@ -47,15 +49,19 @@ export class Agent {
   @Column('boolean', { default: false })
   is_playground!: boolean;
 
+  /** Free `name: value` pairs copied onto every request the key sends. */
+  @Column('jsonb', { default: () => "'{}'::jsonb" })
+  tags!: Tags;
+
   @ManyToOne(() => Tenant, (t) => t.agents, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'tenant_id' })
-  tenant!: Tenant;
+  tenant!: Relation<Tenant>;
 
   @Column('varchar')
   tenant_id!: string;
 
   @OneToOne(() => AgentApiKey, (k) => k.agent, { cascade: true })
-  apiKey!: AgentApiKey;
+  apiKey!: Relation<AgentApiKey>;
 
   @Column(timestampType(), { default: timestampDefault() })
   created_at!: string;

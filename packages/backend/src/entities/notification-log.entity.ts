@@ -16,18 +16,30 @@ export class NotificationLog {
   @Column(timestampType())
   period_end!: string;
 
-  @Column('decimal', { precision: 15, scale: 6 })
+  @Column('decimal', { precision: 20, scale: 6 })
   actual_value!: number;
 
-  @Column('decimal', { precision: 15, scale: 6 })
+  @Column('decimal', { precision: 20, scale: 6 })
   threshold_value!: number;
 
   @Column('varchar')
   metric_type!: string;
 
-  @Column('varchar')
-  agent_name!: string;
+  /** The key of a key rule; null for a tag rule. */
+  @Column('varchar', { nullable: true })
+  agent_name!: string | null;
+
+  /** "name: value" of a tag rule; null for a key rule. */
+  @Column('varchar', { length: 150, nullable: true })
+  target_tag!: string | null;
 
   @Column(timestampType(), { default: timestampDefault() })
   sent_at!: string;
+
+  /** When to send the alert email again after a failure; null when there is nothing to send. */
+  @Column('timestamptz', { nullable: true })
+  email_retry_at!: Date | null;
+
+  @Column('smallint', { default: 0 })
+  email_failures!: number;
 }

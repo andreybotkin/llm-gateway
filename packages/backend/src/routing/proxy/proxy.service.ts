@@ -12,10 +12,16 @@ import { XaiOauthService } from '../oauth/xai/xai-oauth.service';
 import { ForwardResult } from './provider-client';
 import { SessionMomentumService } from './session-momentum.service';
 import { LimitCheckService } from '../../notifications/services/limit-check.service';
+import {
+  describeLimitTarget,
+  formatLimitAmount,
+  limitTargetUrl,
+} from '../../notifications/limit-target';
 import { shouldTriggerFallback } from './fallback-status-codes';
 import { Tier, TIERS, ScorerMessage } from '../../scoring/types';
 import type {
   AuthType,
+  Tags,
   RequestParamDefaults,
   ResponseMode,
   OutputModality,
@@ -58,7 +64,12 @@ import {
   type ResolvedRouteCredentials,
   type RouteCredentialDeps,
 } from './route-credentials';
-import { peekStream, STREAM_WARMUP_MS } from './stream-warmup';
+import {
+  peekStream,
+  STREAM_WARMUP_MS,
+  type WarmupFailure,
+  warmupFailureResponse,
+} from './stream-warmup';
 import { toChatCompletionsRequest } from './responses-adapter';
 import { messagesToChatCompletionsRequest } from './anthropic-messages-adapter';
 import { effectiveRoutesForResponseMode } from '../routing-core/response-mode-guard';
@@ -72,7 +83,7 @@ import {
 } from './openai-model-id';
 import { AutofixService } from '../autofix/autofix.service';
 import type { AutofixRecord } from '../autofix/autofix.types';
-import { recordingResponseFromText } from './attempt-recording-capture';
+import { readFailedAttempt } from './attempt-recording-capture';
 
 type ResolvedRouting = Awaited<ReturnType<ResolveService['resolve']>> & {
   explicit_model_override?: boolean;
@@ -215,18 +226,22 @@ interface HealedReforwardContext {
 }
 
 /**
- * Stand-in for a streaming 200 whose body never produced a byte. Keeps the
+ * Stand-in for a streaming 200 that never started answering. Keeps the
  * attempt and wire fields so fallback, Autofix and recording treat it as a
  * failed provider response.
  */
-function warmupFailureForward(forward: ForwardResult, message: string): ForwardResult {
-  return {
-    ...forward,
-    response: new Response(
-      JSON.stringify({ error: { message: `Stream warmup failed: ${message}` } }),
-      { status: 502, headers: { 'content-type': 'application/json' } },
-    ),
-  };
+function warmupFailureForward(forward: ForwardResult, warmup: WarmupFailure): ForwardResult {
+  return { ...forward, response: warmupFailureResponse(warmup) };
+}
+
+/** The model a patch switched to, or undefined when it kept the original one. */
+function healedModelChange(
+  healedBody: Record<string, unknown>,
+  originalForward: ForwardResult,
+): string | undefined {
+  const { model } = healedBody;
+  if (typeof model !== 'string' || !model) return undefined;
+  return model === originalForward.wireRequestBody?.model ? undefined : model;
 }
 
 @Injectable()
@@ -264,10 +279,11 @@ export class ProxyService {
       providerCacheKey,
       sessionMomentumKey,
       agentName,
+      tags,
       signal,
       specificityOverride,
       headers,
-      startProviderAttempt,
+      startProviderAttempt: startAttempt,
     } = opts;
     const apiMode = opts.apiMode ?? 'chat_completions';
     const routingSource = opts.routingBody ?? body;
@@ -279,7 +295,7 @@ export class ProxyService {
     this.validatePayload(body, apiMode);
     if (routingSource !== body) this.validatePayload(routingSource, apiMode);
 
-    const limitMessage = await this.enforceLimits(tenantId, agentName);
+    const limitMessage = await this.enforceLimits(tenantId, agentName, tags);
     if (limitMessage) {
       return buildFriendlyResponse(limitMessage, body.stream === true, 'limit_exceeded', 'M200');
     }
@@ -329,6 +345,10 @@ export class ProxyService {
     // Pass the agentId here as a thin context bag; the storage is already
     // route-scoped, so no per-provider filter is needed downstream.
     const explicitModelOverride = resolved.explicit_model_override === true;
+    const startProviderAttempt: StartProviderAttempt | undefined =
+      explicitModelOverride && startAttempt
+        ? (attempt) => startAttempt({ ...attempt, direct: true })
+        : startAttempt;
     const scopeKey = modelParamsScopeForRouting({
       tier: resolved.tier,
       specificityCategory: resolved.specificity_category,
@@ -491,6 +511,7 @@ export class ProxyService {
             authType: route.authType,
             apiMode: autofixApiMode,
             requestBody: wireRequestBody,
+            signal,
             reforward: (healedBody) =>
               this.reforwardHealed(healedBody, forward, {
                 agentId,
@@ -572,7 +593,7 @@ export class ProxyService {
     // actually starts delivering data before committing to the client.
     // If the stream stalls or dies, we can still try fallback providers.
     if (forward.response.ok && stream && forward.response.body) {
-      const warmup = await peekStream(forward.response.body, STREAM_WARMUP_MS);
+      const warmup = await peekStream(forward.response.body, STREAM_WARMUP_MS, signal);
       if (warmup.ok) {
         const peeked: ForwardResult = {
           response: new Response(warmup.stream, {
@@ -618,7 +639,17 @@ export class ProxyService {
         `Stream warmup failed: provider=${route.provider} model=${primaryModel} reason=${warmup.reason} message=${warmup.message}`,
       );
 
-      const syntheticForward = warmupFailureForward(forward, warmup.message);
+      const syntheticForward = warmupFailureForward(forward, warmup);
+      this.fallbackService.recordStreamRateLimit(
+        {
+          agentId,
+          provider: route.provider,
+          authType: route.authType,
+          providerKeyLabel: credentials.keyLabel,
+          model: primaryModel,
+        },
+        syntheticForward.response,
+      );
       if (!explicitModelOverride && paramMergeContext) {
         const fallbackResult = await this.tryFallbackChain({
           agentId,
@@ -657,7 +688,7 @@ export class ProxyService {
         }
       }
 
-      // Warmup failed and no fallbacks available: return the synthetic 502
+      // Warmup failed and no fallbacks available: return the synthetic error
       // instead of the original forward (whose body was consumed by peekStream).
       this.recordTierIfScoring(sessionMomentumKey, resolved.tier);
       this.recordCategoryIfValid(sessionMomentumKey, resolved.specificity_category);
@@ -730,13 +761,21 @@ export class ProxyService {
     // verdict and the outcome reported to Phoenix see the stall, and the
     // fallback chain runs from a failed retry instead of a "healed" one.
     if (!ctx.stream || !retry.response.ok || !retry.response.body) return retry;
-    const warmup = await peekStream(retry.response.body, STREAM_WARMUP_MS);
+    const warmup = await peekStream(retry.response.body, STREAM_WARMUP_MS, ctx.signal);
     if (!warmup.ok) {
       this.logger.warn(
         `Autofix retry stream warmup failed: provider=${ctx.provider} model=${ctx.model} ` +
           `reason=${warmup.reason} message=${warmup.message}`,
       );
-      return warmupFailureForward(retry, warmup.message);
+      const failed = warmupFailureForward(retry, warmup);
+      // A patch that changed the model may have gone out on another route.
+      if (!healedModelChange(healedBody, originalForward)) {
+        this.fallbackService.recordStreamRateLimit(
+          { ...ctx, providerKeyLabel: ctx.keyLabel },
+          failed.response,
+        );
+      }
+      return failed;
     }
     return {
       ...retry,
@@ -753,9 +792,8 @@ export class ProxyService {
     originalForward: ForwardResult,
     ctx: HealedReforwardContext,
   ): Promise<ForwardResult> {
-    const originalModel = originalForward.wireRequestBody?.model;
-    const healedModel = typeof healedBody.model === 'string' ? healedBody.model : undefined;
-    if (healedModel && healedModel !== originalModel) {
+    const healedModel = healedModelChange(healedBody, originalForward);
+    if (healedModel) {
       // Phoenix speaks in provider-native model ids. Manifest owns the public
       // `-subscription` route syntax, so add it only while resolving the healed
       // retry. The helper is idempotent for older Phoenix patches that already
@@ -1248,8 +1286,7 @@ export class ProxyService {
     const fallbackModels = fallbackRoutes.map((r) => r.model);
 
     const primaryStatus = forward.response.status;
-    const primaryErrorBody = await forward.response.text();
-    await forward.attempt?.finishRecording?.(recordingResponseFromText(primaryErrorBody));
+    const primaryErrorBody = await readFailedAttempt(forward.response, forward.attempt);
     const primaryProvider = resolved.route?.provider;
     const primaryAuth = resolved.route?.authType;
     const { success, failures } = await this.fallbackService.tryFallbacks(
@@ -1426,26 +1463,25 @@ export class ProxyService {
     this.momentum.recordCategory(sessionKey, category as SpecificityCategory);
   }
 
-  private async enforceLimits(tenantId: string, agentName?: string): Promise<string | null> {
+  /**
+   * C6: the key's block limits and the block limits of each of its tag
+   * pair. The M200 message names the limit and its target.
+   */
+  private async enforceLimits(
+    tenantId: string,
+    agentName?: string,
+    tags?: Tags,
+  ): Promise<string | null> {
     if (!agentName) return null;
-    const exceeded = await this.limitCheck.checkLimits(tenantId, agentName);
+    const exceeded = await this.limitCheck.checkLimits(tenantId, agentName, tags);
     if (!exceeded) return null;
 
-    const fmt =
-      exceeded.metricType === 'cost'
-        ? `$${Number(exceeded.actual).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-        : Number(exceeded.actual).toLocaleString(undefined, { maximumFractionDigits: 0 });
-    const threshFmt =
-      exceeded.metricType === 'cost'
-        ? `$${Number(exceeded.threshold).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-        : Number(exceeded.threshold).toLocaleString(undefined, { maximumFractionDigits: 0 });
-    const dashboardUrl = getDashboardUrl(this.config, agentName, 'limits');
     return formatManifestError('M200', {
-      metric: exceeded.metricType,
-      used: fmt,
-      threshold: threshFmt,
+      threshold: formatLimitAmount(exceeded.metricType, exceeded.threshold),
       period: exceeded.period,
-      dashboardUrl,
+      target: describeLimitTarget(exceeded.target),
+      used: formatLimitAmount(exceeded.metricType, exceeded.actual),
+      dashboardUrl: limitTargetUrl(getDashboardUrl(this.config), exceeded.target, 'guardrails'),
     });
   }
 

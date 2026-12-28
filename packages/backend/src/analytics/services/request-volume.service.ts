@@ -3,15 +3,23 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { AgentMessage } from '../../entities/agent-message.entity';
-import { rangeToInterval } from '../../common/utils/range.util';
+import { rangeCutoff } from '../../common/utils/range.util';
 import { computeCutoff, sqlDateBucket, sqlHourBucket } from '../../common/utils/postgres-sql';
 import {
-  sqlExcludePlayground,
-  sqlAgentScope,
-  sqlIsCompletedStatus,
-  sqlIsFailedStatus,
-  sqlIsSuccessStatus,
-} from './query-helpers';
+  TAG_SERIES_VALUE_PREFIX,
+  NO_TAG_SERIES_KEY,
+  PLATFORM_FILTER_KEY,
+  type TagFilters,
+} from 'manifest-shared';
+import { sqlTagFilterFor, sqlIsFailedStatus, sqlIsSuccessStatus } from './query-helpers';
+import { platformSeriesJoin, platformSeriesKey } from './platform-filter-sql';
+import {
+  TERMINAL_RANK,
+  requestOutcomeCte,
+  requestWindowPredicate,
+  unlinkedAttemptsSql,
+  type RequestWindow,
+} from './request-outcome-sql';
 
 /**
  * Request-level volume metrics (mnfst/llm-gateway#2511).
@@ -30,11 +38,14 @@ import {
  * served-only counter remains correct.
  */
 
-/** Same ranking as the Requests list: success wins, else the terminal failure. */
-const TERMINAL_RANK = `CASE WHEN ${sqlIsSuccessStatus('pa.status')} THEN 3
-       WHEN NOT COALESCE(pa.superseded, false)
-            AND pa.status NOT IN ('fallback_error', 'auto_fixed') THEN 2
-       ELSE 1 END`;
+/** Terminal-attempt columns that attribute a request to what served it. */
+const ATTRIBUTION_COLUMNS = [
+  'provider',
+  'model',
+  'auth_type',
+  'provider_key_label',
+  'tenant_provider_id',
+];
 
 const REQUEST_SUCCEEDED = sqlIsSuccessStatus('t.request_status');
 
@@ -102,17 +113,13 @@ export class RequestVolumeService {
   ) {}
 
   /**
-   * The shared reduction: one row per logical request carrying its terminal
-   * attempt's attribution fields. `$1` tenant, `$2` cutoff, `$3` agent ID
-   * (only when scoped). In-flight requests (`pending`) are excluded — they
-   * have no outcome to chart yet.
+   * The attributed reduction: one row per logical request carrying its terminal
+   * attempt's provider, model and connection. It joins and sorts every attempt
+   * of the window, so only the views that need that attribution use it; the
+   * others read {@link requestOutcomeCte}. In-flight requests (`pending`) are
+   * excluded: they have no outcome to chart yet.
    */
-  private terminalCte(agentScope?: AgentScope, hasTo = false): string {
-    const agentIdx = hasTo ? 4 : 3;
-    const toR = hasTo ? 'AND r.timestamp < $3' : '';
-    const toPa = hasTo ? 'AND pa.timestamp < $3' : '';
-    const agentPredicateR = sqlAgentScope('r', `$${agentIdx}`, agentScope);
-    const agentPredicatePa = sqlAgentScope('pa', `$${agentIdx}`, agentScope);
+  private terminalCte(window: RequestWindow): string {
     return `WITH terminal AS (
       (
         SELECT DISTINCT ON (r.id)
@@ -121,20 +128,13 @@ export class RequestVolumeService {
           r.status AS request_status,
           r.autofix_status,
           r.agent_name,
-          pa.provider,
-          pa.model,
+          r.agent_id,
+          r.tags,
           pa.fallback_from_model,
-          pa.auth_type,
-          pa.provider_key_label,
-          pa.tenant_provider_id
+          ${ATTRIBUTION_COLUMNS.map((column) => `pa.${column}`).join(',\n          ')}
         FROM requests r
         LEFT JOIN agent_messages pa ON pa.request_id = r.id
-        WHERE r.tenant_id = $1
-          AND r.timestamp >= $2
-          ${toR}
-          AND ${sqlIsCompletedStatus('r.status')}
-          ${agentPredicateR}
-          AND ${sqlExcludePlayground('r')}
+        WHERE ${requestWindowPredicate(window)}
         ORDER BY r.id,
           ${TERMINAL_RANK} DESC,
           pa.timestamp DESC,
@@ -142,35 +142,13 @@ export class RequestVolumeService {
       )
       UNION ALL
       (
-        -- Unlinked legacy attempts (pre-backfill): each is its own synthetic
-        -- request, matching the KPI's scoped_requests universe.
-        SELECT
-          pa.id,
-          pa.timestamp,
-          pa.status,
-          CASE WHEN pa.autofix_role = 'retry' AND ${sqlIsSuccessStatus('pa.status')}
-            THEN 'retry_succeeded' ELSE NULL END,
-          pa.agent_name,
-          pa.provider,
-          pa.model,
-          pa.fallback_from_model,
-          pa.auth_type,
-          pa.provider_key_label,
-          pa.tenant_provider_id
-        FROM agent_messages pa
-        WHERE pa.request_id IS NULL
-          AND pa.tenant_id = $1
-          AND pa.timestamp >= $2
-          ${toPa}
-          AND ${sqlIsCompletedStatus('pa.status')}
-          ${agentPredicatePa}
-          AND ${sqlExcludePlayground('pa')}
+        ${unlinkedAttemptsSql(window, ATTRIBUTION_COLUMNS)}
       )
     )`;
   }
 
   private params(tenantId: string, range: string, agentScope?: AgentScope): unknown[] {
-    const cutoff = computeCutoff(rangeToInterval(range));
+    const cutoff = rangeCutoff(range);
     return agentScope ? [tenantId, cutoff, agentScope.agentId] : [tenantId, cutoff];
   }
 
@@ -208,7 +186,7 @@ export class RequestVolumeService {
 
   /**
    * Request-level disposition totals for the current and previous window from
-   * ONE terminal-CTE scan.
+   * ONE scan.
    *
    * The KPI cards report the current window and need the previous window only
    * for the trend arrow. Scanning `[from, to)` once and splitting the counts at
@@ -222,6 +200,7 @@ export class RequestVolumeService {
     splitAt: string;
     to?: string;
     agentScope?: AgentScope;
+    tagFilters?: TagFilters;
   }): Promise<{ current: DispositionTotals; previous: DispositionTotals }> {
     const empty = (): DispositionTotals => ({
       total: 0,
@@ -231,7 +210,7 @@ export class RequestVolumeService {
       error: 0,
     });
     if (!params.tenantId) return { current: empty(), previous: empty() };
-    // `terminalCte(..., hasTo=true)` expects $2 = lower bound, $3 = upper bound,
+    // The window (`hasTo`) expects $2 = lower bound, $3 = upper bound,
     // $4 = agent ID. The window split then becomes the next parameter.
     const sqlParams: unknown[] = [
       params.tenantId,
@@ -241,7 +220,8 @@ export class RequestVolumeService {
     if (params.agentScope) sqlParams.push(params.agentScope.agentId);
     sqlParams.push(params.splitAt);
     const splitIdx = sqlParams.length;
-    const sql = `${this.terminalCte(params.agentScope, true)}
+    const tagFilter = sqlTagFilterFor(params.tagFilters, sqlParams);
+    const sql = `${requestOutcomeCte({ agentScope: params.agentScope, hasTo: true, tagFilter })}
       SELECT ${DISPOSITION_EXPR} AS dim,
         COUNT(*) FILTER (WHERE t.ts >= $${splitIdx})::int AS current_count,
         COUNT(*) FILTER (WHERE t.ts < $${splitIdx})::int AS previous_count
@@ -288,6 +268,7 @@ export class RequestVolumeService {
     agentScope?: AgentScope;
     failedOnly?: boolean;
     connection?: ConnectionScope;
+    tagFilters?: TagFilters;
   }): Promise<DispositionRow[]> {
     if (!params.tenantId) return [];
     const bucketExpr = params.hourly ? sqlHourBucket('t.ts') : sqlDateBucket('t.ts');
@@ -296,7 +277,9 @@ export class RequestVolumeService {
       params.failedOnly ? `${DISPOSITION_EXPR} = 'error'` : '',
       this.connectionPredicate(params.connection, sqlParams).replace(/^AND /, ''),
     ].filter(Boolean);
-    const sql = `${this.terminalCte(params.agentScope)}
+    const tagFilter = sqlTagFilterFor(params.tagFilters, sqlParams);
+    const window = { agentScope: params.agentScope, hasTo: false, tagFilter };
+    const sql = `${params.connection ? this.terminalCte(window) : requestOutcomeCte(window)}
       SELECT ${bucketExpr} AS bucket, ${DISPOSITION_EXPR} AS dim, COUNT(*)::int AS count
       FROM terminal t
       ${predicates.length ? `WHERE ${predicates.join(' AND ')}` : ''}
@@ -305,25 +288,38 @@ export class RequestVolumeService {
     return (await this.messageRepo.query(sql, sqlParams)) as DispositionRow[];
   }
 
-  /** Request volume per harness bucket (terminal attribution, requests level). */
+  /**
+   * Request volume per key bucket (terminal attribution, requests level). With
+   * `groupTag`, the series are that tag's values, and `__none__` holds the
+   * requests that carry none.
+   */
   async getVolumeByAgentTimeseries(
     range: string,
     tenantId: string | null,
     hourly: boolean,
+    tagFilters?: TagFilters,
+    groupTag?: string,
   ): Promise<Array<Record<string, unknown>>> {
     if (!tenantId) return [];
     const bucketExpr = hourly ? sqlHourBucket('t.ts') : sqlDateBucket('t.ts');
     const bucketAlias = hourly ? 'hour' : 'date';
-    const sql = `${this.terminalCte()}
+    const sqlParams = this.params(tenantId, range);
+    const tagFilter = sqlTagFilterFor(tagFilters, sqlParams);
+    let seriesExpr = `COALESCE(t.agent_name, 'Unknown')`;
+    if (groupTag === PLATFORM_FILTER_KEY) {
+      seriesExpr = platformSeriesKey();
+    } else if (groupTag !== undefined) {
+      sqlParams.push(groupTag);
+      seriesExpr = `COALESCE('${TAG_SERIES_VALUE_PREFIX}' || (t.tags ->> $${sqlParams.length}), '${NO_TAG_SERIES_KEY}')`;
+    }
+    const sql = `${requestOutcomeCte({ agentScope: undefined, hasTo: false, tagFilter }, { outcome: false })}
       SELECT ${bucketExpr} AS ${bucketAlias},
-        COALESCE(t.agent_name, 'Unknown') AS agent_name,
+        ${seriesExpr} AS agent_name,
         COUNT(*)::int AS messages
-      FROM terminal t
+      FROM terminal t ${groupTag === PLATFORM_FILTER_KEY ? platformSeriesJoin('t', '$1') : ''}
       GROUP BY 1, 2
       ORDER BY 1 ASC`;
-    return (await this.messageRepo.query(sql, this.params(tenantId, range))) as Array<
-      Record<string, unknown>
-    >;
+    return (await this.messageRepo.query(sql, sqlParams)) as Array<Record<string, unknown>>;
   }
 
   /**
@@ -334,7 +330,12 @@ export class RequestVolumeService {
    */
   async getVolumeByDimension(
     dim: 'provider' | 'agent_name' | 'model',
-    params: { tenantId: string | null; range?: string; agentScope?: AgentScope },
+    params: {
+      tenantId: string | null;
+      range?: string;
+      agentScope?: AgentScope;
+      tagFilters?: TagFilters;
+    },
   ): Promise<DimensionVolumeRow[]> {
     if (!params.tenantId) return [];
     const range = params.range ?? '7d';
@@ -342,7 +343,10 @@ export class RequestVolumeService {
       dim === 'provider'
         ? `CASE WHEN t.provider LIKE 'custom:%' THEN 'custom' ELSE COALESCE(t.provider, 'manifest') END`
         : `t.${dim}`;
-    const sql = `${this.terminalCte(params.agentScope)}
+    const sqlParams = this.params(params.tenantId, range, params.agentScope);
+    const tagFilter = sqlTagFilterFor(params.tagFilters, sqlParams);
+    const window = { agentScope: params.agentScope, hasTo: false, tagFilter };
+    const sql = `${dim === 'agent_name' ? requestOutcomeCte(window) : this.terminalCte(window)}
       SELECT ${keyExpr} AS key,
         COUNT(*)::int AS requests,
         COUNT(*) FILTER (WHERE ${sqlIsFailedStatus('t.request_status')})::int AS failed,
@@ -352,10 +356,7 @@ export class RequestVolumeService {
       FROM terminal t
       ${dim === 'provider' ? '' : `WHERE t.${dim} IS NOT NULL`}
       GROUP BY 1`;
-    const rows = (await this.messageRepo.query(
-      sql,
-      this.params(params.tenantId, range, params.agentScope),
-    )) as Array<{
+    const rows = (await this.messageRepo.query(sql, sqlParams)) as Array<{
       key: string;
       requests: number;
       failed: number;

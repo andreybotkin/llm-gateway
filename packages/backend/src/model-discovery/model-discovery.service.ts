@@ -36,6 +36,8 @@ import {
 } from '../routing/xiaomi-region';
 import { getZaiCodingPlanBaseUrl } from '../routing/zai-region';
 import { CopilotTokenService } from '../routing/proxy/copilot-token.service';
+import { ProviderParamSpecService } from '../routing/routing-core/provider-param-spec.service';
+import type { SubscriptionCatalogModel } from '../routing/routing-core/modelparams-model-listing';
 import {
   findOpenRouterPrefix,
   lookupWithVariants,
@@ -96,6 +98,7 @@ interface ModelsCacheEntry {
 interface DiscoverModelsOptions {
   forceRefresh?: boolean;
   skipModelsDevRefresh?: boolean;
+  requireFreshModels?: boolean;
 }
 
 @Injectable()
@@ -133,7 +136,21 @@ export class ModelDiscoveryService {
     @Optional()
     @InjectRepository(AgentEnabledProvider)
     private readonly enabledProviderRepo: Repository<AgentEnabledProvider> | null = null,
+    @Optional()
+    @Inject(ProviderParamSpecService)
+    private readonly paramSpecs: ProviderParamSpecService | null = null,
   ) {}
+
+  /**
+   * Subscription models modelparams.dev lists for this provider, minus the ids
+   * the provider is known to refuse on a subscription (PROVIDER_BLOCKLIST).
+   */
+  private subscriptionCatalogModels(providerId: string): SubscriptionCatalogModel[] {
+    const blocked = PROVIDER_BLOCKLIST[`${providerId.toLowerCase()}-subscription`];
+    return (this.paramSpecs?.listSubscriptionModels(providerId) ?? []).filter(
+      (model) => !blocked?.has(model.id),
+    );
+  }
 
   async discoverModels(
     provider: TenantProvider,
@@ -148,6 +165,7 @@ export class ModelDiscoveryService {
         apiKey = decryptWithAny(provider.api_key_encrypted, getDecryptionSecrets()).plaintext;
       } catch {
         this.logger.warn(`Failed to decrypt key for provider ${provider.provider}`);
+        if (options.requireFreshModels) throw new Error('Could not decrypt connection credentials');
         return [];
       }
     }
@@ -183,7 +201,8 @@ export class ModelDiscoveryService {
       } else if (lowerProvider === 'copilot' && this.copilotTokenService) {
         try {
           apiKey = await this.copilotTokenService.getCopilotToken(apiKey);
-        } catch {
+        } catch (error) {
+          if (options.requireFreshModels) throw error;
           this.logger.warn(
             'Copilot token exchange failed for model discovery — falling back to known models',
           );
@@ -266,7 +285,11 @@ export class ModelDiscoveryService {
     // subscription discovery is also static so connecting Claude Code does
     // not spend live /models or /messages calls before the first real request.
     if (useCuratedSubscriptionModels) {
-      raw = buildSubscriptionFallbackModels(provider.provider, subscriptionRegion);
+      raw = buildSubscriptionFallbackModels(
+        provider.provider,
+        subscriptionRegion,
+        this.subscriptionCatalogModels(provider.provider),
+      );
       if (raw.length > 0) {
         this.logger.log(
           `Subscription provider ${provider.provider} — using ${raw.length} curated models`,
@@ -295,7 +318,11 @@ export class ModelDiscoveryService {
       // actually grants must use the curated `knownModels` list — otherwise
       // the routing UI offers models that 404 at chat time.
       if (raw.length === 0 && provider.auth_type === 'subscription') {
-        raw = buildSubscriptionFallbackModels(provider.provider, subscriptionRegion);
+        raw = buildSubscriptionFallbackModels(
+          provider.provider,
+          subscriptionRegion,
+          this.subscriptionCatalogModels(provider.provider),
+        );
         if (raw.length > 0) {
           this.logger.log(
             `Subscription provider ${provider.provider} — using ${raw.length} curated models`,
@@ -333,7 +360,12 @@ export class ModelDiscoveryService {
     // For subscription providers, supplement live discovery with the explicit
     // curated list so users can always select known supported models.
     if (provider.auth_type === 'subscription') {
-      raw = supplementWithKnownModels(raw, provider.provider, subscriptionRegion);
+      raw = supplementWithKnownModels(
+        raw,
+        provider.provider,
+        subscriptionRegion,
+        this.subscriptionCatalogModels(provider.provider),
+      );
     }
 
     // Preserve the full AuthType union (api_key / subscription / local) —
@@ -362,6 +394,10 @@ export class ModelDiscoveryService {
     const filtered = reconciled.filter(
       (model) => carriesText(model.inputModalities) && carriesText(model.outputModalities),
     );
+
+    if (filtered.length === 0 && options.requireFreshModels) {
+      throw new Error('Discovery returned no usable models');
+    }
 
     const previousCachedCount = Array.isArray(provider.cached_models)
       ? provider.cached_models.length
@@ -652,7 +688,8 @@ export class ModelDiscoveryService {
           displayName: m.model_name,
           provider: cpKey,
           authType: customAuthTypes.get(cpKey) ?? 'api_key',
-          contextWindow: m.context_window ?? DEFAULT_CONTEXT_WINDOW,
+          contextWindow: m.runtime_context_window ?? m.context_window ?? DEFAULT_CONTEXT_WINDOW,
+          ...(m.runtime_context_window != null && { contextWindowSource: 'runtime' }),
           inputPricePerToken: inputPerToken,
           outputPricePerToken: outputPerToken,
           capabilityReasoning: false,

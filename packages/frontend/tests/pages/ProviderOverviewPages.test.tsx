@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { Show } from 'solid-js';
@@ -49,7 +50,8 @@ vi.mock('@solidjs/router', () => ({
   useSearchParams: () => [{}],
 }));
 
-vi.mock('../../src/services/api/core.js', () => ({
+vi.mock('../../src/services/api/core.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/services/api/core.js')>()),
   fetchJson: () => Promise.resolve({ by_class: {}, by_origin: {} }),
   fetchMutate: (...args: unknown[]) => apiMocks.fetchMutate(...args),
   routingPath: (agent: string, path: string) => `/api/v1/routing/${agent}/${path}`,
@@ -61,6 +63,8 @@ vi.mock('../../src/services/api.js', async () => {
   );
   return {
     getAgents: (...args: unknown[]) => apiMocks.getAgents(...args),
+    // GlobalOverview asks for the default key when the account has none.
+    ensureDefaultKey: () => Promise.resolve({ agent: null }),
     getCustomProviders: (...args: unknown[]) => apiMocks.getCustomProviders(...args),
     getGlobalProviders: (...args: unknown[]) => apiMocks.getGlobalProviders(...args),
     getGlobalProviderUsage: (...args: unknown[]) => apiMocks.getGlobalProviderUsage(...args),
@@ -91,10 +95,10 @@ vi.mock('../../src/services/api/analytics.js', () => ({
   CONNECTION_SUCCESS_RATE_TOOLTIP:
     'Successful attempts over all attempts for this connection, on the filtered period.',
   CONNECTION_HARNESS_SUCCESS_RATE_TOOLTIP:
-    'Successful attempts over all attempts for this harness on this connection.',
-  HARNESS_SUCCESS_RATE_TOOLTIP: 'Successful requests over all requests for this harness.',
+    'Successful attempts over all attempts for this key on this connection.',
+  HARNESS_SUCCESS_RATE_TOOLTIP: 'Successful requests over all requests for this key.',
   HARNESS_TOTAL_REQUESTS_TOOLTIP:
-    'Logical requests from this harness, one per call, whatever the number of attempts.',
+    'Logical requests from this key, one per call, whatever the number of attempts.',
   attemptSuccessRate: (row: { attempts: number; succeeded?: number }) =>
     !row.attempts || row.succeeded == null ? null : row.succeeded / row.attempts,
   getOverview: (...args: unknown[]) => apiMocks.getOverview(...args),
@@ -135,6 +139,7 @@ vi.mock('../../src/services/providers.js', () => ({
     { id: 'openai', name: 'OpenAI' },
     { id: 'anthropic', name: 'Anthropic', supportsSubscription: true },
     { id: 'ollama', name: 'Ollama', localOnly: true },
+    { id: 'llamacpp', name: 'llama.cpp', localOnly: true, defaultLocalPort: 8080 },
   ],
 }));
 
@@ -149,54 +154,15 @@ vi.mock('../../src/components/ProviderIcon.jsx', () => ({
   customProviderLogo: () => null,
 }));
 
+// UnifiedChartCard loads the reliability chart lazily; the real one pulls in
+// uPlot, which calls matchMedia (absent in jsdom) when it loads.
+vi.mock('../../src/components/ReliabilityChart.jsx', () => ({
+  default: () => <div data-testid="reliability-chart" />,
+}));
+
 vi.mock('../../src/components/MultiAgentTokenChart.jsx', () => ({
   AGENT_COLORS: ['#111111', '#222222', '#333333'],
   default: () => <div data-testid="multi-agent-token-chart" />,
-}));
-
-vi.mock('../../src/components/ProviderChartCard.jsx', () => ({
-  default: (props: {
-    activeView: string;
-    onViewChange: (view: 'messages' | 'tokens' | 'cost') => void;
-    tokensValue: number;
-    tokensTrendPct?: number;
-    requestsValue: number;
-    requestsTrendPct?: number;
-    costValue?: number;
-    costTrendPct?: number;
-    costInfoTooltip?: string;
-    range?: string;
-    agentTimeseries?: { agents: string[]; timeseries: unknown[] };
-    agentRequestTimeseries?: { agents: string[]; timeseries: unknown[] };
-    agentCostTimeseries?: { agents: string[]; timeseries: unknown[] };
-    requestStatusTimeseries?: { keys: string[] };
-    selfHealedTimeseries?: { keys: string[] };
-    selfHealedValue?: number;
-    seriesFilters?: unknown;
-    colorMap?: Record<string, string>;
-  }) => (
-    <div data-active-view={props.activeView} data-testid="provider-chart-card">
-      <button onClick={() => props.onViewChange('messages')}>Requests chart</button>
-      <button onClick={() => props.onViewChange('tokens')}>Tokens chart</button>
-      <button onClick={() => props.onViewChange('cost')}>Cost chart</button>
-      <span>{props.tokensValue}</span>
-      <span>{props.tokensTrendPct ?? 0}</span>
-      <span>{props.requestsValue}</span>
-      <span>{props.requestsTrendPct ?? 0}</span>
-      <span>{props.costValue ?? 0}</span>
-      <span>{props.costTrendPct ?? 0}</span>
-      <span>{props.costInfoTooltip ?? ''}</span>
-      <span>{props.range}</span>
-      <span data-testid="ts-agents">{props.agentTimeseries?.agents.join(',') ?? ''}</span>
-      <span data-testid="msg-agents">{props.agentRequestTimeseries?.agents.join(',') ?? ''}</span>
-      <span data-testid="cost-agents">{props.agentCostTimeseries?.agents.join(',') ?? ''}</span>
-      <span data-testid="color-keys">{Object.keys(props.colorMap ?? {}).join(',')}</span>
-      <span data-testid="status-keys">{props.requestStatusTimeseries?.keys.join(',') ?? ''}</span>
-      <span data-testid="healed-keys">{props.selfHealedTimeseries?.keys.join(',') ?? ''}</span>
-      <span data-testid="healed-value">{props.selfHealedValue ?? ''}</span>
-      <div data-testid="series-filters">{props.seriesFilters as any}</div>
-    </div>
-  ),
 }));
 
 vi.mock('../../src/components/UnifiedChartCard.jsx', () => ({
@@ -364,7 +330,11 @@ const { MOCK_FREE_PLAN_REQUESTS_PER_MONTH } = vi.hoisted(() => ({
   MOCK_FREE_PLAN_REQUESTS_PER_MONTH: 10_000,
 }));
 
-vi.mock('manifest-shared', () => ({
+vi.mock('manifest-shared', async (importOriginal) => ({
+  // Every other export (the tag and platform filter constants…) stays real.
+  ...(await importOriginal<typeof import('manifest-shared')>()),
+  normalizeProviderName: (await importOriginal<typeof import('manifest-shared')>())
+    .normalizeProviderName,
   FREE_PLAN_REQUESTS_PER_MONTH: MOCK_FREE_PLAN_REQUESTS_PER_MONTH,
   PLAN_LIMITS: {
     free: { requestsPerMonth: MOCK_FREE_PLAN_REQUESTS_PER_MONTH },
@@ -372,6 +342,13 @@ vi.mock('manifest-shared', () => ({
   },
   platformIcon: () => 'robot',
   PLATFORM_LABELS: { codex: 'Codex' },
+  // The tag filter and grouping of the Overview (S4).
+  TAG_FILTER_PARAM_PREFIX: 'tag.',
+  NO_TAG_SERIES_KEY: '__none__',
+  tagSeriesValue: (key: string) => (key.startsWith('v:') ? key.slice(2) : null),
+  formatTag: (name: string, value: string) => `${name}: ${value}`,
+  // The URL tag filters are checked with the shared validator (LEAD-D15).
+  validateTagFilters: (await importOriginal<typeof import('manifest-shared')>()).validateTagFilters,
   // routing-utils (imported by GlobalOverview for stripCustomPrefix) reads
   // these at module scope.
   SHARED_PROVIDERS: [],
@@ -379,6 +356,10 @@ vi.mock('manifest-shared', () => ({
     m.startsWith('opencode-go/') ? m.slice('opencode-go/'.length) : null,
   inferProviderFromModel: (m: string) => (m.startsWith('custom:') ? 'custom' : null),
   isSuccessStatus: (s: string | null | undefined) => s == null || s === 'ok' || s === 'success',
+  // The tier badges read the tier lists (retired complexity tiers).
+  TIERS: (await importOriginal<typeof import('manifest-shared')>()).TIERS,
+  ALL_TIERS: (await importOriginal<typeof import('manifest-shared')>()).ALL_TIERS,
+  TIER_LABELS_ALL: (await importOriginal<typeof import('manifest-shared')>()).TIER_LABELS_ALL,
 }));
 
 // Local providers only exist on self-hosted installs.
@@ -388,6 +369,7 @@ vi.mock('../../src/services/setup-status.js', () => ({
 }));
 
 import GlobalOverview from '../../src/pages/GlobalOverview';
+import { ReportedMutationError } from '../../src/services/api/core.js';
 import ConnectionDetail from '../../src/pages/providers/ConnectionDetail';
 import { resetPlanStore } from '../../src/services/plan-store';
 
@@ -797,12 +779,12 @@ afterEach(() => {
 });
 
 describe('GlobalOverview (analytics)', () => {
-  it('renders the dashboard with harness and provider data', async () => {
+  it('renders the dashboard with key and provider data', async () => {
     const { container } = render(() => <GlobalOverview />);
 
     await waitFor(() => expect(screen.getByTestId('provider-chart-card')).toBeDefined());
     expect(screen.getByText('Overview')).toBeDefined();
-    expect(screen.getByText('All your harnesses and providers')).toBeDefined();
+    expect(screen.getByText('All your keys and providers')).toBeDefined();
     expect(screen.getAllByText('Demo Agent').length).toBeGreaterThan(0);
     expect(screen.getAllByText('OpenAI').length).toBeGreaterThan(0);
     // The shared MessageTable renders a binary status: the ok row is "Success"
@@ -845,7 +827,7 @@ describe('GlobalOverview (analytics)', () => {
     expect(routerState.navigate).toHaveBeenCalledWith('/messages?request=msg-recent-1');
   });
 
-  it('navigates to harness and connection detail on row click', async () => {
+  it('navigates to key and connection detail on row click', async () => {
     render(() => <GlobalOverview />);
     await waitFor(() => expect(screen.getByTestId('provider-chart-card')).toBeDefined());
 
@@ -857,13 +839,65 @@ describe('GlobalOverview (analytics)', () => {
     fireEvent.click(providerCell!);
     expect(routerState.navigate).toHaveBeenCalledWith('/providers/connections/conn-openai');
 
-    // harness row → harness detail
+    // key row → key detail
     const harnessRow = screen
       .getAllByText('Worker Agent')
       .map((el) => el.closest('tr'))
       .find((tr) => tr);
     fireEvent.click(harnessRow!);
-    expect(routerState.navigate).toHaveBeenCalledWith('/harnesses/worker-agent');
+    expect(routerState.navigate).toHaveBeenCalledWith('/keys/worker-agent');
+  });
+
+  it('opens key and connection detail from the keyboard like a click', async () => {
+    render(() => <GlobalOverview />);
+    await waitFor(() => expect(screen.getByTestId('provider-chart-card')).toBeDefined());
+
+    const connectionRow = screen
+      .getAllByText('OpenAI')
+      .map((el) => el.closest('tr'))
+      .find((tr) => tr?.querySelector('td'))!;
+    expect(connectionRow.getAttribute('tabindex')).toBe('0');
+    fireEvent.keyDown(connectionRow, { key: 'Enter' });
+    expect(routerState.navigate).toHaveBeenCalledWith('/providers/connections/conn-openai');
+
+    const keyRow = screen
+      .getAllByText('Worker Agent')
+      .map((el) => el.closest('tr'))
+      .find((tr) => tr)!;
+    expect(keyRow.getAttribute('tabindex')).toBe('0');
+    const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    keyRow.dispatchEvent(space);
+    expect(space.defaultPrevented).toBe(true);
+    expect(routerState.navigate).toHaveBeenCalledWith('/keys/worker-agent');
+
+    routerState.navigate.mockClear();
+    fireEvent.keyDown(keyRow, { key: 'a' });
+    fireEvent.keyDown(keyRow.querySelector('td')!, { key: 'Enter' });
+    fireEvent.keyDown(connectionRow, { key: 'Tab' });
+    fireEvent.keyDown(connectionRow.querySelector('td')!, { key: 'Enter' });
+    expect(routerState.navigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps a provider row without a connection out of the tab order', async () => {
+    const noConnection = { ...providersResponse.providers[0], connections: [] };
+    apiMocks.getGlobalProviders.mockResolvedValue({ providers: [noConnection] });
+    apiMocks.getGlobalProviderUsage.mockResolvedValue(usageFrom({ providers: [noConnection] }));
+    render(() => <GlobalOverview />);
+    await waitFor(() => expect(screen.getByTestId('provider-chart-card')).toBeDefined());
+
+    const row = await waitFor(() => {
+      const found = screen
+        .getAllByText('OpenAI')
+        .map((el) => el.closest('tr'))
+        .find((tr) => tr?.querySelector('td'));
+      if (!found) throw new Error('waiting for the provider row');
+      return found;
+    });
+    expect(row.hasAttribute('tabindex')).toBe(false);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(routerState.navigate).not.toHaveBeenCalledWith(
+      expect.stringContaining('/providers/connections/'),
+    );
   });
 
   it('limits Free users to 7-day dashboard ranges and labels longer ranges as Pro-only', async () => {
@@ -874,7 +908,7 @@ describe('GlobalOverview (analytics)', () => {
 
     await waitFor(() => expect(screen.getByTestId('provider-chart-card')).toBeDefined());
     await waitFor(() => expect(localStorage.getItem('manifest_global_range')).toBe('7d'));
-    expect(apiMocks.getOverview).toHaveBeenCalledWith('7d', undefined, true);
+    expect(apiMocks.getOverview).toHaveBeenCalledWith('7d', undefined, true, {});
 
     const rangeSelect = screen.getByRole('combobox') as HTMLSelectElement;
     const lockedOptions = Array.from(rangeSelect.options).filter((option) =>
@@ -925,16 +959,16 @@ describe('GlobalOverview (analytics)', () => {
     expect(screen.getByText('qwen-2.5')).toBeDefined();
   });
 
-  it('shows the empty state when there are no harnesses and no providers', async () => {
+  it('shows the empty state when there are no keys and no providers', async () => {
     apiMocks.getAgents.mockResolvedValue({ agents: [] });
     apiMocks.getGlobalProviders.mockResolvedValue({ providers: [] });
 
     render(() => <GlobalOverview />);
     await waitFor(() => expect(screen.getByText('No activity yet')).toBeDefined());
-    expect(screen.getByText('Set up harness')).toBeDefined();
+    expect(screen.getByText('Connect a platform')).toBeDefined();
 
-    // The Add Harness modal opens from the empty-state CTA.
-    fireEvent.click(screen.getByText('Set up harness'));
+    // The Add Key modal opens from the empty-state CTA.
+    fireEvent.click(screen.getByText('Connect a platform'));
     await waitFor(() => expect(screen.getByTestId('add-agent-modal')).toBeDefined());
     fireEvent.click(screen.getByText('Dismiss add agent'));
     await waitFor(() => expect(screen.queryByTestId('add-agent-modal')).toBeNull());
@@ -946,7 +980,7 @@ describe('GlobalOverview (analytics)', () => {
 
     render(() => <GlobalOverview />);
     await waitFor(() => expect(screen.getByText('No activity yet')).toBeDefined());
-    fireEvent.click(screen.getByText('Set up harness'));
+    fireEvent.click(screen.getByText('Connect a platform'));
     await waitFor(() => expect(screen.getByTestId('add-agent-modal')).toBeDefined());
 
     const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
@@ -957,7 +991,7 @@ describe('GlobalOverview (analytics)', () => {
     setItem.mockRestore();
   });
 
-  it('shows the no-providers state when harnesses exist without providers', async () => {
+  it('shows the no-providers state when keys exist without providers', async () => {
     apiMocks.getGlobalProviders.mockResolvedValue({ providers: [] });
 
     render(() => <GlobalOverview />);
@@ -986,11 +1020,11 @@ describe('GlobalOverview (analytics)', () => {
 });
 
 describe('ConnectionDetail (analytics)', () => {
-  it('renders connection analytics, models, and harness breakdown', async () => {
+  it('renders connection analytics, models, and key breakdown', async () => {
     const { container } = render(() => <ConnectionDetail />);
 
     await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
-    expect(screen.getAllByText('Harnesses').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Keys').length).toBeGreaterThan(0);
     expect(screen.getAllByText('gpt-5').length).toBeGreaterThan(0);
     expect(screen.getByTestId('requests-info-tooltip').textContent).toContain('autofixed attempts');
     // Recent messages table renders model and token data (description is no longer displayed).
@@ -1001,6 +1035,7 @@ describe('ConnectionDetail (analytics)', () => {
     // Manage opens an inline modal (not the ProviderSelectModal).
     fireEvent.click(screen.getByText('Manage'));
     expect(screen.getByText('Connection name')).toBeDefined();
+    expect((screen.getByLabelText('Connection name') as HTMLInputElement).tagName).toBe('INPUT');
     // Close the inline manage modal via the Done button.
     fireEvent.click(screen.getByText('Done'));
 
@@ -1012,6 +1047,20 @@ describe('ConnectionDetail (analytics)', () => {
       });
       fireEvent.scroll(scroller);
     }
+  });
+
+  it('shows the Request ID for a recent Provider Attempt', async () => {
+    apiMocks.getConnectionDetail.mockResolvedValue({
+      ...connectionDetail,
+      recent_messages: [
+        { ...connectionDetail.recent_messages[0], id: 'attempt-1', request_id: 'request-1' },
+        { ...connectionDetail.recent_messages[0], id: 'attempt-2', request_id: null },
+      ],
+    });
+    render(() => <ConnectionDetail />);
+    const requestCell = await screen.findByRole('cell', { name: 'request-' });
+    const rows = requestCell.closest('tbody')!.rows;
+    expect(Array.from(rows, (row) => row.cells[1]?.textContent)).toEqual(['request-', '—']);
   });
 
   it('persists chart range and view selection', async () => {
@@ -1032,14 +1081,14 @@ describe('ConnectionDetail (analytics)', () => {
     fireEvent.click(screen.getByText('Requests chart'));
 
     // Grouping buttons, in order: HTTP status (default), attempt status,
-    // harness. No provider grouping and no request notion here.
+    // key. No provider grouping and no request notion here.
     await waitFor(() => expect(screen.getByText('By HTTP status')).toBeDefined());
     expect(screen.getByText('By HTTP status').className).toContain('--active');
     const buttons = screen
       .getAllByRole('button')
       .map((b) => b.textContent?.trim())
       .filter((t) => t?.startsWith('By '));
-    expect(buttons).toEqual(['By HTTP status', 'By attempt status', 'By harness']);
+    expect(buttons).toEqual(['By HTTP status', 'By attempt status', 'By key']);
 
     // Default view feeds the HTTP-status series.
     await waitFor(() => expect(screen.getByTestId('status-keys').textContent).toBe('200,429'));
@@ -1061,13 +1110,13 @@ describe('ConnectionDetail (analytics)', () => {
       'conn-openai',
     );
 
-    // Switching to By harness hands the chart the attempts-per-agent series.
-    fireEvent.click(screen.getByText('By harness'));
+    // Switching to By key hands the chart the attempts-per-agent series.
+    fireEvent.click(screen.getByText('By key'));
     await waitFor(() => expect(screen.getByTestId('status-keys').textContent).toBe(''));
     expect(screen.getByTestId('msg-agents').textContent).toBe('demo-agent');
   });
 
-  it('applies the harness selection to the attempts-by-harness series', async () => {
+  it('applies the key selection to the attempts-by-key series', async () => {
     const emptySeries = { agents: [], timeseries: [] };
     apiMocks.getPerAgentTimeseries.mockResolvedValue(emptySeries);
     apiMocks.getPerAgentMessageTimeseries.mockResolvedValue(emptySeries);
@@ -1080,10 +1129,10 @@ describe('ConnectionDetail (analytics)', () => {
     render(() => <ConnectionDetail />);
     await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
     fireEvent.click(screen.getByText('Requests chart'));
-    fireEvent.click(screen.getByText('By harness'));
+    fireEvent.click(screen.getByText('By key'));
     await waitFor(() => expect(screen.getByTestId('msg-agents').textContent).toBe('alpha,beta'));
 
-    fireEvent.click(screen.getAllByText('All harnesses (2)').at(-1)!);
+    fireEvent.click(screen.getAllByText('All keys (2)').at(-1)!);
     fireEvent.click(screen.getByText('beta'));
     await waitFor(() => expect(screen.getByTestId('msg-agents').textContent).toBe('alpha'));
   });
@@ -1134,37 +1183,11 @@ describe('ConnectionDetail (analytics)', () => {
     ['Failed attempts', '&attempts=has_failed'],
     ['Succeeded attempts', '&attempts=has_succeeded'],
     ['Fallback retries', '&trigger=fallback'],
+    ['Autofixed attempts', '&trigger=autofix'],
   ])('links the %s card to the connection-scoped Requests log', async (label, extra) => {
-    const { container } = render(() => <ConnectionDetail />);
-    await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
-    const card = await waitFor(() => {
-      const found = [...container.querySelectorAll('.overview-stat-card')].find((c) =>
-        c.textContent?.includes(label),
-      );
-      expect(found).toBeDefined();
-      return found!;
-    });
-    fireEvent.click(card);
-    // Scoped to THIS connection and the card's window, never the whole provider.
-    expect(routerState.navigate).toHaveBeenCalledWith(
-      `/messages?connections=conn-openai&range=7d${extra}`,
-    );
-  });
-
-  it('links the Autofixed attempts card', async () => {
-    const { container } = render(() => <ConnectionDetail />);
-    await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
-    const card = await waitFor(() => {
-      const found = [...container.querySelectorAll('.overview-stat-card')].find((c) =>
-        c.textContent?.includes('Autofixed attempts'),
-      );
-      expect(found).toBeDefined();
-      return found!;
-    });
-    fireEvent.click(card);
-    expect(routerState.navigate).toHaveBeenCalledWith(
-      '/messages?connections=conn-openai&range=7d&trigger=autofix',
-    );
+    render(() => <ConnectionDetail />);
+    const link = await screen.findByRole('link', { name: new RegExp(label) });
+    expect(link.getAttribute('href')).toBe(`/messages?connections=conn-openai&range=7d${extra}`);
   });
 
   it('opens the inline manage modal from the connection detail', async () => {
@@ -1215,7 +1238,7 @@ describe('ConnectionDetail (analytics)', () => {
     expect(screen.getByText('Inactive')).toBeDefined();
     expect(screen.getByText('No requests yet.')).toBeDefined();
     expect(screen.getByText('No model usage data yet.')).toBeDefined();
-    expect(screen.getByText('No harnesses have used this provider yet.')).toBeDefined();
+    expect(screen.getByText('No keys have used this provider yet.')).toBeDefined();
     // Manage button is present even for inactive connections.
     expect(screen.getByText('Manage')).toBeDefined();
     // back link points to subscriptions for subscription auth type
@@ -1286,11 +1309,20 @@ describe('ConnectionDetail (analytics)', () => {
     );
 
     const { container } = render(() => <ConnectionDetail />);
-    // Loading state renders a skeleton placeholder (no "Loading..." text).
-    expect(container.querySelector('[style*="skeleton-pulse"]')).not.toBeNull();
+    // Loading state renders the page structure (no "Loading..." text).
+    expect(container.querySelector('.skeleton')).not.toBeNull();
+    const blocks = ['.connection-detail__header', '.overview-stats--5', '.chart-card'];
+    for (const block of blocks) expect(container.querySelector(block)).not.toBeNull();
+    const titles = () =>
+      [...container.querySelectorAll('.panel__title')].map((el) => el.textContent?.trim());
+    const loadingTitles = titles();
+    expect(loadingTitles).toEqual(['Recent Requests', 'Models', 'Keys']);
 
     resolveDetail(connectionDetail);
     await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
+    // The loader draws the panels the loaded page has, in the same order.
+    expect(titles()).toEqual(loadingTitles);
+    expect(container.querySelector('.skeleton')).toBeNull();
   });
 
   it('shows a not-found state for a missing/deleted connection (P3)', async () => {
@@ -1316,7 +1348,7 @@ describe('ConnectionDetail (analytics)', () => {
 
     const { container } = render(() => <ConnectionDetail />);
     await waitFor(() => expect(screen.getByText("Couldn't load this connection")).toBeDefined());
-    expect(container.querySelector('[style*="skeleton-pulse"]')).toBeNull();
+    expect(container.querySelector('.skeleton')).toBeNull();
 
     // Retry re-fetches; on success the connection renders.
     apiMocks.getConnectionDetail.mockResolvedValueOnce(connectionDetail);
@@ -1364,6 +1396,91 @@ describe('ConnectionDetail (analytics)', () => {
     fireEvent.click(screen.getByText('Manage'));
     // Custom providers open the CustomProviderForm in edit mode
     await waitFor(() => expect(screen.getByText('Edit custom provider')).toBeDefined());
+  });
+
+  it('opens the custom edit form without a key', async () => {
+    apiMocks.getAgents.mockResolvedValue({ agents: [] });
+    routerState.params = { connectionId: 'conn-custom' };
+    apiMocks.getConnectionDetail.mockResolvedValue({
+      ...connectionDetail,
+      connection: { ...connectionDetail.connection, id: 'conn-custom', provider: 'custom:cp-1' },
+    });
+    render(() => <ConnectionDetail />);
+
+    await screen.findByText('Custom Provider', { selector: 'h1' });
+    fireEvent.click(screen.getByRole('button', { name: 'Manage' }));
+
+    expect(await screen.findByRole('dialog', { name: 'Edit custom provider' })).toBeDefined();
+    expect(apiMocks.getCustomProviders).toHaveBeenCalledWith('');
+  });
+
+  it('opens the active replacement when visiting an old llama.cpp connection', async () => {
+    routerState.params = { connectionId: 'conn-old-llama' };
+    apiMocks.getConnectionDetail.mockResolvedValue({
+      ...connectionDetail,
+      connection: {
+        ...connectionDetail.connection,
+        id: 'conn-old-llama',
+        provider: 'llamacpp',
+        auth_type: 'local',
+        label: 'Old llama.cpp',
+        cached_model_count: 0,
+        is_active: false,
+      },
+    });
+    apiMocks.getGlobalProviders.mockResolvedValue({
+      providers: [
+        {
+          provider: 'custom:cp-retired-alias',
+          display_name: 'llama-cpp',
+          auth_type: 'local',
+          connections: [{ id: 'conn-retired-alias', is_active: false }],
+        },
+        {
+          provider: 'custom:cp-llama',
+          display_name: 'llama.cpp',
+          auth_type: 'local',
+          connections: [{ id: 'conn-new-llama', is_active: true }],
+        },
+      ],
+      model_counts: {},
+    });
+
+    render(() => <ConnectionDetail />);
+    await waitFor(() =>
+      expect(routerState.navigate).toHaveBeenCalledWith('/providers/connections/conn-new-llama', {
+        replace: true,
+      }),
+    );
+  });
+
+  it('shows llama.cpp branding and the saved model count for its local connection', async () => {
+    routerState.params = { connectionId: 'conn-new-llama' };
+    const models = [{ model_name: 'inkling-2-mini-local' }];
+    apiMocks.getCustomProviders.mockResolvedValue([{ id: 'cp-llama', name: 'llama.cpp', models }]);
+    apiMocks.getConnectionDetail.mockResolvedValue({
+      ...connectionDetail,
+      connection: {
+        ...connectionDetail.connection,
+        id: 'conn-new-llama',
+        provider: 'custom:cp-llama',
+        auth_type: 'local',
+        cached_model_count: 0,
+      },
+    });
+
+    const { container } = render(() => <ConnectionDetail />);
+    await screen.findByRole('heading', { name: /llama\.cpp/ });
+
+    expect(
+      container.querySelector('.connection-detail__title [data-provider-icon="llamacpp"]'),
+    ).not.toBeNull();
+    expect(screen.getByText('Models:').parentElement?.textContent).toMatch(/Models:\s*1/);
+    expect(screen.queryByText('Custom')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Manage' }));
+    expect(screen.getByText(/^1 model$/)).toBeDefined();
+    expect(screen.getByText('Connection name')).toBeDefined();
+    expect(screen.queryByTestId('custom-provider-form')).toBeNull();
   });
 
   const setupCustomConnectionDetail = () => {
@@ -1444,13 +1561,13 @@ describe('ConnectionDetail (analytics)', () => {
     await waitFor(() => expect(screen.getAllByText('Custom key').length).toBeGreaterThan(0));
   });
 
-  it('falls back to no providers when the harness list cannot load', async () => {
+  it('falls back to no providers when the key list cannot load', async () => {
     apiMocks.getAgents.mockRejectedValue(new Error('agents down'));
 
     render(() => <ConnectionDetail />);
     await waitFor(() => expect(screen.getAllByText('Default').length).toBeGreaterThan(0));
 
-    // Manage still opens the inline modal even when harness list fails.
+    // Manage still opens the inline modal even when key list fails.
     fireEvent.click(screen.getByText('Manage'));
     expect(screen.getByText('Connection name')).toBeDefined();
     fireEvent.click(screen.getByText('Done'));
@@ -1472,7 +1589,7 @@ describe('ConnectionDetail (analytics)', () => {
     fireEvent.click(screen.getByText('Requests chart'));
 
     // filter persistence (toggle / select all) all throw + swallow
-    fireEvent.click(screen.getByText('All harnesses (2)'));
+    fireEvent.click(screen.getByText('All keys (2)'));
     const toggle = screen
       .getAllByText('demo-agent')
       .find((el) => el.closest('.agent-filter-select'));
@@ -1510,6 +1627,25 @@ describe('ConnectionDetail (analytics)', () => {
     await waitFor(() => expect(screen.queryByText('Connection name')).toBeNull());
     // Detail is refetched (initial load + refetch).
     expect(apiMocks.getConnectionDetail.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('submits a rename only once while Enter is pressed repeatedly', async () => {
+    let finishRename!: () => void;
+    apiMocks.renameConnection.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishRename = resolve;
+      }),
+    );
+    render(() => <ConnectionDetail />);
+    const input = await openManageModal();
+    fireEvent.input(input, { target: { value: 'Renamed' } });
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(apiMocks.renameConnection).toHaveBeenCalledTimes(1);
+    finishRename();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('shows an inline error when renaming a connection fails', async () => {
@@ -1562,7 +1698,7 @@ describe('ConnectionDetail (analytics)', () => {
     expect(apiMocks.renameConnection).not.toHaveBeenCalled();
   });
 
-  it('renames a connection when the workspace has no harness', async () => {
+  it('renames a connection when the workspace has no key', async () => {
     apiMocks.getAgents.mockResolvedValue({ agents: [] });
     render(() => <ConnectionDetail />);
     const input = await openManageModal();
@@ -1641,7 +1777,7 @@ describe('ConnectionDetail (analytics)', () => {
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Failed to disconnect'));
   });
 
-  it('disconnects a connection when the workspace has no harness', async () => {
+  it('disconnects a connection when the workspace has no key', async () => {
     apiMocks.getAgents.mockResolvedValue({ agents: [] });
     render(() => <ConnectionDetail />);
     await openManageModal();
@@ -1655,15 +1791,21 @@ describe('ConnectionDetail (analytics)', () => {
     expect(routerState.navigate).toHaveBeenCalledWith('/providers/usage-based');
   });
 
-  it('refreshes models and refetches on success', async () => {
+  it('updates the model count without remounting the manage dialog', async () => {
+    apiMocks.getConnectionDetail.mockResolvedValueOnce(connectionDetail).mockResolvedValueOnce({
+      ...connectionDetail,
+      connection: { ...connectionDetail.connection, cached_model_count: 11 },
+    });
     render(() => <ConnectionDetail />);
     await openManageModal();
+    const dialog = screen.getByRole('dialog');
 
     fireEvent.click(screen.getByText('Refresh models'));
 
-    await waitFor(() => expect(apiMocks.refreshConnectionModels).toHaveBeenCalledWith());
+    expect(await screen.findByText('11 models')).toBeDefined();
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(apiMocks.refreshConnectionModels).toHaveBeenCalledWith('conn-openai');
     expect(toastMock.success).toHaveBeenCalledWith('Models refreshed');
-    expect(apiMocks.getConnectionDetail.mock.calls.length).toBeGreaterThan(1);
   });
 
   it('shows an error toast when refreshing models fails', async () => {
@@ -1676,7 +1818,26 @@ describe('ConnectionDetail (analytics)', () => {
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Failed to refresh models'));
   });
 
-  it('refreshes models when the workspace has no harness', async () => {
+  it('keeps the notification already shown by a failed refresh or disconnect', async () => {
+    apiMocks.refreshConnectionModels.mockRejectedValueOnce(
+      new ReportedMutationError('refresh failed'),
+    );
+    apiMocks.disconnectConnection.mockRejectedValueOnce(
+      new ReportedMutationError('disconnect failed'),
+    );
+    render(() => <ConnectionDetail />);
+    await openManageModal();
+
+    fireEvent.click(screen.getByText('Refresh models'));
+    await screen.findByText('Refresh models');
+
+    fireEvent.click(screen.getByText('Disconnect'));
+    await screen.findByText('Disconnect');
+
+    expect(toastMock.error).not.toHaveBeenCalled();
+  });
+
+  it('refreshes models when the workspace has no key', async () => {
     apiMocks.getAgents.mockResolvedValue({ agents: [] });
     render(() => <ConnectionDetail />);
     await openManageModal();
@@ -1688,9 +1849,8 @@ describe('ConnectionDetail (analytics)', () => {
   });
 
   it('hides model refresh for a custom provider in the fallback modal', async () => {
-    // No harness → the custom-provider form can't load, so the generic modal
-    // shows. Discovery skips custom providers, so offering refresh would lie.
-    apiMocks.getAgents.mockResolvedValue({ agents: [] });
+    // Missing provider details use the generic modal without discovery.
+    apiMocks.getCustomProviders.mockResolvedValue([]);
     routerState.params = { connectionId: 'conn-custom' };
     apiMocks.getConnectionDetail.mockResolvedValue({
       ...connectionDetail,
@@ -1704,15 +1864,23 @@ describe('ConnectionDetail (analytics)', () => {
     expect(screen.getByText('Disconnect')).toBeDefined();
   });
 
-  it('closes the manage modal when Escape is pressed on the overlay', async () => {
+  it('moves focus into Manage, wraps Tab, and restores focus after Escape', async () => {
     render(() => <ConnectionDetail />);
-    await openManageModal();
-    expect(screen.getByText('Connection name')).toBeDefined();
+    const trigger = await screen.findByRole('button', { name: 'Manage' });
+    trigger.focus();
+    fireEvent.click(trigger);
 
-    const overlay = document.querySelector('.modal-overlay') as HTMLElement;
-    fireEvent.keyDown(overlay, { key: 'Escape' });
+    const close = await screen.findByRole('button', { name: 'Close' });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+    const done = screen.getByRole('button', { name: 'Done' });
+    expect(document.activeElement).toBe(done);
+    fireEvent.keyDown(done, { key: 'Tab' });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Escape' });
 
-    await waitFor(() => expect(screen.queryByText('Connection name')).toBeNull());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it('renders the subscription connection-info copy for an active subscription', async () => {
@@ -1785,6 +1953,31 @@ describe('ConnectionDetail (analytics)', () => {
 
     await waitFor(() => expect(screen.queryByText('Connection name')).toBeNull());
     expect(apiMocks.disconnectConnection).not.toHaveBeenCalled();
+  });
+
+  it('submits an inactive delete only once while Enter is pressed repeatedly', async () => {
+    apiMocks.getConnectionDetail.mockResolvedValue({
+      ...connectionDetail,
+      connection: { ...connectionDetail.connection, is_active: false },
+    });
+    let finishDelete!: (result: { notifications: string[] }) => void;
+    apiMocks.disconnectConnection.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishDelete = resolve;
+      }),
+    );
+    render(() => <ConnectionDetail />);
+    await openManageModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete', exact: true }));
+    const input = screen.getByLabelText('Type the connection name to confirm');
+    fireEvent.input(input, { target: { value: 'Default' } });
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(apiMocks.disconnectConnection).toHaveBeenCalledTimes(1);
+    finishDelete({ notifications: [] });
+    await waitFor(() => expect(routerState.navigate).toHaveBeenCalled());
   });
 
   it('deletes an inactive subscription connection and navigates back on success', async () => {

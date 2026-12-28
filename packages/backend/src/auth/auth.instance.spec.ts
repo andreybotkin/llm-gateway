@@ -6,7 +6,21 @@ const mockBetterAuth = jest.fn().mockReturnValue({
 });
 
 jest.mock('better-auth', () => ({ betterAuth: mockBetterAuth }));
-jest.mock('pg', () => ({ Pool: jest.fn() }));
+jest.mock('pg', () => ({
+  Pool: jest.fn(function (this: { on: jest.Mock }) {
+    this.on = jest.fn();
+  }),
+}));
+jest.mock('better-auth/api', () => ({
+  APIError: class APIError extends Error {
+    constructor(
+      public status: string,
+      public body: { code: string; message: string },
+    ) {
+      super(body.message);
+    }
+  },
+}));
 const mockStripePlugin = jest.fn().mockReturnValue({ id: 'stripe' });
 jest.mock('@better-auth/stripe', () => ({ stripe: mockStripePlugin }));
 // The MCP/OAuth plugins are ESM-only. Jest (Node 22) cannot require them, so
@@ -73,6 +87,47 @@ describe('auth.instance', () => {
     expect(mod.auth).toBeDefined();
   });
 
+  describe('sign-up guard', () => {
+    async function runHook(signups: string, userExists: boolean): Promise<unknown> {
+      process.env['SIGNUPS_ENABLED'] = signups;
+      loadModule();
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { Pool } = require('pg') as { Pool: jest.Mock };
+      const query = jest.fn().mockResolvedValue({ rows: [{ exists: userExists }] });
+      Pool.mock.instances[0].query = query;
+      const config = mockBetterAuth.mock.calls[0][0];
+      return config.databaseHooks.user.create.before();
+    }
+
+    it('lets a user be created when sign-ups are open', async () => {
+      await expect(runHook('true', true)).resolves.toBeUndefined();
+    });
+
+    it('lets the first user be created when sign-ups are closed', async () => {
+      await expect(runHook('false', false)).resolves.toBeUndefined();
+    });
+
+    it('reads SIGNUPS_ENABLED when the hook runs, not when the module loads', async () => {
+      process.env['SIGNUPS_ENABLED'] = 'true';
+      loadModule();
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { Pool } = require('pg') as { Pool: jest.Mock };
+      Pool.mock.instances[0].query = jest.fn().mockResolvedValue({ rows: [{ exists: true }] });
+      process.env['SIGNUPS_ENABLED'] = 'false';
+      const config = mockBetterAuth.mock.calls[0][0];
+      await expect(config.databaseHooks.user.create.before()).rejects.toMatchObject({
+        body: { code: 'SIGNUPS_DISABLED' },
+      });
+    });
+
+    it('refuses another user with SIGNUPS_DISABLED when sign-ups are closed', async () => {
+      await expect(runHook('false', true)).rejects.toMatchObject({
+        status: 'FORBIDDEN',
+        body: { code: 'SIGNUPS_DISABLED' },
+      });
+    });
+  });
+
   it('calls betterAuth with telemetry disabled', () => {
     loadModule();
 
@@ -83,7 +138,7 @@ describe('auth.instance', () => {
 
   it('caches the session in a signed cookie so validation skips the database', () => {
     // Every authenticated request validates the session. In production the
-    // database round trip behind that costs ~0.5 s per call on the Railway
+    // database round trip behind that costs ~0.5 s per call on the hosted
     // path even though the statements themselves take 0.3 ms, and it is paid
     // by the browser's get-session probe and by every SessionGuard cache miss.
     // The cookie cache answers from the signed cookie until maxAge, so a

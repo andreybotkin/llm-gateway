@@ -17,50 +17,32 @@
 
 ## What is Manifest Gateway?
 
-Manifest Gateway is an open-source LLM gateway for agents and apps. It sits between your agents and your LLM providers (OpenAI, Anthropic, Gemini, local models, and 300+ more) and gives you complete control over routing decisions. Define custom routing rules, set fallbacks when models fail, enable self-healing with Autofix, and track everything from one dashboard.
+Manifest Gateway is an open-source LLM gateway for agents and apps. It sits between your agents and LLM providers such as OpenAI, Anthropic, Gemini, and local models, covering 700+ models overall, and gives you complete control over routing decisions. Define custom routing rules, set fallbacks when models fail, enable self-healing with Autofix, and track everything from one dashboard.
 
 - **Custom routing rules**: route by model, header, complexity, or task type
 - **Automatic fallbacks**: if a model fails, the next one picks up instantly
 - **Self-healing with Autofix**: failed requests are repaired in real time before they break your app
 - **Cost control**: set limits and track spending across all providers
+- **Tags on keys**: tag your keys (`user`, `project`, `client`…) to split spend and cap budgets per tag
 - **Self-hosted**: your requests, your providers, your data — complete privacy
 
-![manifest-gh](https://raw.githubusercontent.com/mnfst/llm-gateway/HEAD/.github/assets/manifest-screenshot.png)
+![Manifest LLM Gateway requests log](https://manifest.build/images/screenshots/gateway-requests.webp)
 
 ---
 
-## Table of contents
-
-- [Supported providers](#supported-providers)
-- [Manifest vs OpenRouter](#manifest-vs-openrouter)
-- [Installation](#installation)
-  - [Option 1: Quickstart install script (recommended)](#option-1-quickstart-install-script-recommended)
-  - [Option 2: Docker Compose (manual)](#option-2-docker-compose-manual)
-  - [Option 3: Docker Run (bring your own PostgreSQL)](#option-3-docker-run-bring-your-own-postgresql)
-  - [First request](#first-request)
-  - [Verifying the image signature](#verifying-the-image-signature)
-  - [Custom port](#custom-port)
-  - [Exposing on the LAN](#exposing-on-the-lan)
-- [Image tags](#image-tags)
-- [Upgrading](#upgrading)
-- [Backup & persistence](#backup--persistence)
-- [Connecting local LLM servers](#connecting-local-llm-servers)
-- [Environment variables](#environment-variables)
-- [Links](#links)
-
 ## Supported providers
 
-Works with 300+ models across OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Qwen, MiniMax, Kimi, Amazon Nova, Z.ai, OpenRouter, Ollama, and any provider with an OpenAI-compatible API. Connect with an API key, or reuse an existing paid subscription (ChatGPT Plus/Pro, Claude Max/Pro, Kimi Coding Plan, GLM Coding Plan, etc.) where supported.
+Works with 700+ models across OpenAI, Anthropic, Google Gemini, DeepSeek, xAI, Mistral, Qwen, MiniMax, Kimi, Amazon Nova, Z.ai, OpenRouter, Ollama, and any provider with an OpenAI-compatible API. Connect with an API key, or reuse an existing paid subscription (ChatGPT Plus/Pro, Claude Max/Pro, Kimi Coding Plan, GLM Coding Plan, etc.) where supported.
 
 ## Manifest vs OpenRouter
 
-|              | Manifest                                          | OpenRouter                                          |
-| ------------ | ------------------------------------------------- | --------------------------------------------------- |
+|  | Manifest | OpenRouter |
+| --- | --- | --- |
 | Architecture | Your Manifest instance forwards to your providers | Cloud proxy. All traffic goes through their servers |
-| Cost         | Free                                              | 5% fee on every API call                            |
-| Source code  | MIT, fully open                                   | Proprietary                                         |
-| Data privacy | Self-hosted, no middleman                         | Prompts and responses pass through a third party    |
-| Transparency | Open scoring. You see why a model was chosen      | No visibility into routing decisions                |
+| Cost | Free | 5% fee on every API call |
+| Source code | MIT, fully open | Proprietary |
+| Data privacy | Self-hosted, no middleman | Prompts and responses pass through a third party |
+| Transparency | Open scoring. You see why a model was chosen | No visibility into routing decisions |
 
 ---
 
@@ -155,6 +137,8 @@ docker compose down       # keeps data
 docker compose down -v    # deletes everything
 ```
 
+Both containers restart by themselves after a crash or a host reboot, unless you stopped them. Installed before this was added? Upgrading the image keeps your old `docker-compose.yml`: add `restart: unless-stopped` under `manifest:` and under `postgres:`, then run `docker compose up -d`.
+
 ### Option 3: Docker Run (bring your own PostgreSQL)
 
 If you already have PostgreSQL running, replace `user`, `pass`, and `host` with your actual database credentials, then run this in your terminal:
@@ -168,6 +152,7 @@ docker run -d \
   -e DATABASE_URL=postgresql://user:pass@host:5432/manifest \
   -e BETTER_AUTH_SECRET=$(openssl rand -hex 32) \
   -e BETTER_AUTH_URL=http://localhost:2099 \
+  -e SHUTDOWN_DRAIN_MS=0 \
   manifestdotbuild/manifest
 ```
 
@@ -184,6 +169,7 @@ docker run -d `
   -e DATABASE_URL=postgresql://user:pass@host:5432/manifest `
   -e BETTER_AUTH_SECRET=$secret `
   -e BETTER_AUTH_URL=http://localhost:2099 `
+  -e SHUTDOWN_DRAIN_MS=0 `
   manifestdotbuild/manifest
 ```
 
@@ -200,6 +186,7 @@ docker run -d ^
   -e DATABASE_URL=postgresql://user:pass@host:5432/manifest ^
   -e BETTER_AUTH_SECRET=<your-64-char-secret> ^
   -e BETTER_AUTH_URL=http://localhost:2099 ^
+  -e SHUTDOWN_DRAIN_MS=0 ^
   manifestdotbuild/manifest
 ```
 
@@ -402,22 +389,25 @@ sets this automatically).
 
 ## Environment variables
 
-| Variable                           | Required    | Default                                      | Description                                                                                                                                                                                                |
-| ---------------------------------- | ----------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`                     | Yes         | --                                           | PostgreSQL connection string                                                                                                                                                                               |
-| `BETTER_AUTH_SECRET`               | Yes         | --                                           | Session signing secret (min 32 chars)                                                                                                                                                                      |
-| `MANIFEST_ENCRYPTION_KEY`          | Recommended | falls back to `BETTER_AUTH_SECRET`           | Separate 32+ char key encrypting stored provider keys and OAuth tokens. The install script generates one; set it before first boot, since introducing it later means re-encrypting what is already stored. |
-| `BETTER_AUTH_URL`                  | No          | `http://localhost:${PORT}`                   | Public URL. Must match the URL in the browser                                                                                                                                                              |
-| `PORT`                             | No          | `2099`                                       | Dashboard port — sets both the published host port and the internal listener                                                                                                                               |
-| `OLLAMA_HOST`                      | No          | `http://host.docker.internal:11434`          | Ollama endpoint for the built-in tile. Override to point at a LAN-hosted Ollama.                                                                                                                           |
-| `MANIFEST_MODE`                    | No          | auto (Docker → selfhosted)                   | `selfhosted` or `cloud`. `local` is a legacy alias. Self-hosted mode allows private/http URLs for custom providers.                                                                                        |
-| `MANIFEST_DISABLE_HSTS`            | No          | unset                                        | Set `1` to silence the boot warning about serving over plain HTTP on a LAN                                                                                                                                 |
-| `THROTTLE_LIMIT` / `THROTTLE_TTL`  | No          | `100` / `60000`                              | Rate limit: requests per window, window in ms                                                                                                                                                              |
-| `DB_POOL_MAX` / `AUTH_DB_POOL_MAX` | No          | `10` / `5`                                   | PostgreSQL pool sizes (app pool, Better Auth pool)                                                                                                                                                         |
-| `SENTRY_DSN`                       | No          | unset                                        | Opt-in error monitoring. Sentry is not initialised unless set                                                                                                                                              |
-| `MANIFEST_TELEMETRY_DISABLED`      | No          | `0`                                          | Set `1` to disable anonymous usage telemetry                                                                                                                                                               |
-| `TELEMETRY_ENDPOINT`               | No          | `https://telemetry.manifest.build/v1/report` | Send the usage report to your own collector instead                                                                                                                                                        |
-| `AUTOFIX_GLOBAL_ENABLED`           | No          | `true`                                       | Deployment-wide Autofix kill switch. Set `false` to make no calls to the Autofix service at all, boot health check included                                                                                |
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Yes | -- | PostgreSQL connection string |
+| `BETTER_AUTH_SECRET` | Yes | -- | Session signing secret (min 32 chars) |
+| `MANIFEST_ENCRYPTION_KEY` | Recommended | falls back to `BETTER_AUTH_SECRET` | Separate 32+ char key encrypting stored provider keys and OAuth tokens. The install script generates one; set it before first boot, since introducing it later means re-encrypting what is already stored. |
+| `BETTER_AUTH_URL` | No | `http://localhost:${PORT}` | Public URL. Must match the URL in the browser |
+| `PORT` | No | `2099` | Dashboard port — sets both the published host port and the internal listener |
+| `OLLAMA_HOST` | No | `http://host.docker.internal:11434` | Ollama endpoint for the built-in tile. Override to point at a LAN-hosted Ollama. |
+| `MANIFEST_MODE` | No | auto (Docker → selfhosted) | `selfhosted` or `cloud`. `local` is a legacy alias. Self-hosted mode allows private/http URLs for custom providers. |
+| `MANIFEST_DISABLE_HSTS` | No | unset | Set `1` to silence the boot warning about serving over plain HTTP on a LAN |
+| `THROTTLE_LIMIT` / `THROTTLE_TTL` | No | `100` / `60000` | Rate limit: requests per window, window in ms |
+| `DB_POOL_MAX` / `AUTH_DB_POOL_MAX` | No | `10` / `5` | PostgreSQL pool sizes (app pool, Better Auth pool) |
+| `SHUTDOWN_DRAIN_MS` | No | `0` in the bundled compose file, `10000` in the image | How long to keep accepting new requests after a stop signal, so a load balancer can move traffic to another replica. A single container needs `0`: answers in flight can still finish, until Docker's 10 s stop timeout cuts them. With `10000`, give the container a 30 s stop timeout so answers and their records have time after the drain |
+| `SENTRY_DSN` | No | unset | Opt-in error monitoring. Sentry is not initialised unless set |
+| `MANIFEST_TELEMETRY_DISABLED` | No | `0` | Set `1` to disable anonymous usage telemetry |
+| `TELEMETRY_ENDPOINT` | No | `https://telemetry.manifest.build/v1/report` | Send the usage report to your own collector instead |
+| `MODEL_DEPRECATIONS_DISABLED` | No | unset | Set `true` to never download the model deprecation catalogue. The dashboard then shows no deprecation tag or notification |
+| `MODEL_DEPRECATIONS_URL` | No | `https://manifest.build/models/catalog.json` | Read the model deprecation catalogue from your own mirror instead |
+| `AUTOFIX_GLOBAL_ENABLED` | No | `true` | Deployment-wide Autofix kill switch. Set `false` to make no calls to the Autofix service at all, boot health check included |
 
 `NODE_ENV` and `SEED_DATA` are deliberately fixed by the compose file and are
 not knobs here: the image is a production artifact, and the demo-data seeder
@@ -427,65 +417,15 @@ first-run setup wizard to create your admin account.
 Full env var reference:
 [manifest.build/llm-gateway/docs/reference/environment-variables](https://manifest.build/llm-gateway/docs/reference/environment-variables/)
 
-## Anonymous usage telemetry
+## Privacy and outbound calls
 
-Manifest sends a small anonymous usage report once per 24h so the maintainers
-can see how the project is being used. Aggregates only — no prompts, no
-message contents, no API keys, nothing that identifies a user. The report is
-a random install UUID (generated once, no PII), the Manifest version, and
-aggregate counters grouped by provider, routing tier, auth type, agent
-platform, OS, and arch.
+Besides your provider traffic, Manifest makes three outbound calls, each with an off switch:
 
-To disable, set `MANIFEST_TELEMETRY_DISABLED=1` in your `.env` file and
-restart the container. The full field list is published at
-[manifest.build/llm-gateway/docs/self-hosted#telemetry](https://manifest.build/llm-gateway/docs/self-hosted/#telemetry).
+- **Model deprecation catalogue**: a daily `GET` of `https://manifest.build/models/catalog.json`, with no identifiers. Set `MODEL_DEPRECATIONS_DISABLED=true` to turn it off, or `MODEL_DEPRECATIONS_URL` to read your own mirror.
+- **Anonymous usage report**: every 24h, aggregates only. Set `MANIFEST_TELEMETRY_DISABLED=1` to turn it off.
+- **Autofix**: off by default for every agent. When on, failed requests, with secrets scrubbed, go to `https://autofix.manifest.build`. Set `AUTOFIX_GLOBAL_ENABLED=false` to make no Autofix calls at all.
 
-## Autofix privacy and instance identity
-
-Autofix is off by default for every agent in self-hosted Manifest. When you turn
-it on for an agent, Autofix calls announce your install's random anonymous ID,
-the Manifest version, and the agent platform from a fixed list; custom platform
-names are sent as `other`. There is no registration step and no credential: the
-ID is announced, not issued, and the healing service records it the first time
-it sees it.
-
-**That ID is the same anonymous install UUID the usage report uses.** One
-identity per install, so Autofix activity and the aggregate telemetry report can
-be linked to the same install by Manifest. Neither carries a user, tenant, or
-email. If you want them unlinked, there is no setting for that today — the
-identifier is shared by design.
-
-Autofix works by sending a failed request to the healing service so it can
-produce a corrected body. The failing request body, provider error, provider,
-and API mode are therefore sent after known secrets are scrubbed. Secret
-scrubbing does not remove arbitrary personal information from prompts. Successful
-traffic is not sent. If `AUTOFIX_REPORT_ALL_4XX=true`, scrubbed bodies for other
-request-side 4xx failures are also sent as diagnostic observations (up to
-256 KiB), under the same per-agent opt-in.
-
-If no agent has Autofix enabled, no healing call is made and **no ID is ever
-created** — it is generated on first use, so an install that never enables
-Autofix and never reports telemetry has no identity at all. Only the public,
-unauthenticated boot-time health check may contact the service, and it never
-creates an identity. Set `AUTOFIX_GLOBAL_ENABLED=false` to disable every Autofix
-service call, boot health check included.
-
-The Autofix endpoint itself is not configurable — it is a constant in the image
-(`https://autofix.manifest.build`). There is no supported way to point an
-install at a different healing service.
-
-`MANIFEST_TELEMETRY_DISABLED=1` stops the aggregate usage report and nothing
-else; it does not disable Autofix, and it does not stop Autofix from creating and
-announcing the shared ID.
-
-After restoring or cloning a database, you can force a fresh identity:
-
-```sql
-DELETE FROM install_metadata;
-```
-
-This resets the shared ID, so the next Autofix call and the next usage report
-both announce a new one. Your install will look like a new install to both.
+Details: [manifest.build/llm-gateway/docs/self-hosted#telemetry](https://manifest.build/llm-gateway/docs/self-hosted/#telemetry).
 
 ## Links
 

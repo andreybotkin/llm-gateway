@@ -24,12 +24,13 @@ import { PlaygroundRun } from '../entities/playground-run.entity';
 import { PlaygroundColumn } from '../entities/playground-column.entity';
 import { ReasoningContentCacheEntry } from '../entities/reasoning-content-cache-entry.entity';
 import { AgentEnabledProvider } from '../entities/agent-enabled-provider.entity';
-import { PublicErrorPage } from '../entities/public-error-page.entity';
 import { WaitlistClaim } from '../entities/waitlist-claim.entity';
 import { TenantRequestUsage } from '../entities/tenant-request-usage.entity';
 import { CliAuthCode } from '../entities/cli-auth-code.entity';
 import { CacheInvalidation } from '../entities/cache-invalidation.entity';
 import { AgentUsageDaily } from '../entities/agent-usage-daily.entity';
+import { TenantTag } from '../entities/tenant-tag.entity';
+import { ListView } from '../entities/list-view.entity';
 import { RenameWaitlistClaimsTable1800000000000 } from './migrations/1800000000000-RenameWaitlistClaimsTable';
 import { ReclassifyPlanRequestLimitMessages1800100000000 } from './migrations/1800100000000-ReclassifyPlanRequestLimitMessages';
 import { AddMessageErrorCode1800200000000 } from './migrations/1800200000000-AddMessageErrorCode';
@@ -59,6 +60,14 @@ import { AddAgentMessagesDirectUsageIndex1802900000000 } from './migrations/1802
 import { CoverRequestsLogFilters1803000000000 } from './migrations/1803000000000-CoverRequestsLogFilters';
 import { CoverHarnessRequestsIndex1803100000000 } from './migrations/1803100000000-CoverHarnessRequestsIndex';
 import { CreateCacheInvalidations1803200000000 } from './migrations/1803200000000-CreateCacheInvalidations';
+import { DetachFormerStripeAccount1803300000000 } from './migrations/1803300000000-DetachFormerStripeAccount';
+import { AddTags1803400000000 } from './migrations/1803400000000-AddTags';
+import { AddTagIndexes1803500000000 } from './migrations/1803500000000-AddTagIndexes';
+import { AddTagLimitTargets1803600000000 } from './migrations/1803600000000-AddTagLimitTargets';
+import { ForgetUnusedTenantTags1803700000000 } from './migrations/1803700000000-ForgetUnusedTenantTags';
+import { WidenLimitAmounts1803800000000 } from './migrations/1803800000000-WidenLimitAmounts';
+import { CreateListViews1803900000000 } from './migrations/1803900000000-CreateListViews';
+import { AddAlertEmailRetry1804100000000 } from './migrations/1804100000000-AddAlertEmailRetry';
 import { InitialSchema1771464895790 } from './migrations/1771464895790-InitialSchema';
 import { HashApiKeys1771500000000 } from './migrations/1771500000000-HashApiKeys';
 import { ModelPricingImprovements1771600000000 } from './migrations/1771600000000-ModelPricingImprovements';
@@ -200,12 +209,13 @@ export const entities = [
   ReasoningContentCacheEntry,
   AgentEnabledProvider,
   BackfillState,
-  PublicErrorPage,
   WaitlistClaim,
   TenantRequestUsage,
   CliAuthCode,
   AgentUsageDaily,
   CacheInvalidation,
+  TenantTag,
+  ListView,
 ];
 
 export const migrations = [
@@ -356,4 +366,12 @@ export const migrations = [
   CoverRequestsLogFilters1803000000000,
   CoverHarnessRequestsIndex1803100000000,
   CreateCacheInvalidations1803200000000,
+  DetachFormerStripeAccount1803300000000,
+  AddTags1803400000000,
+  AddTagIndexes1803500000000,
+  AddTagLimitTargets1803600000000,
+  ForgetUnusedTenantTags1803700000000,
+  WidenLimitAmounts1803800000000,
+  CreateListViews1803900000000,
+  AddAlertEmailRetry1804100000000,
 ];
