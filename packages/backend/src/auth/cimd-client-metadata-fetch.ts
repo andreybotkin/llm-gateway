@@ -6,7 +6,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { request, type RequestOptions } from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { Readable } from 'node:stream';
-import { isSelfHosted } from '../common/utils/detect-self-hosted';
+import { allowPrivateDestinations } from '../common/utils/private-destinations';
 import { isCloudMetadataIp } from '../common/utils/url-validation';
 
 const BODY_FORBIDDEN_RESPONSE_STATUSES = new Set([204, 205, 304]);
@@ -78,7 +78,7 @@ export const fetchClientMetadataResource: ClientMetadataResourceFetch = async (i
   }
   // Self-hosted operators control their network, so a CIMD document on a private
   // or loopback host is legitimate there. Cloud installs keep the strict gate.
-  const allowPrivate = isSelfHosted();
+  const allowPrivate = allowPrivateDestinations();
   let addresses: LookupAddress[] | undefined;
   try {
     addresses = await lookup(hostname, { all: true, verbatim: true });

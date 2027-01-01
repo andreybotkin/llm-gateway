@@ -88,6 +88,8 @@ services:
       - MCP_ALLOW_ANONYMOUS_CLIENT_REGISTRATION=${MCP_ALLOW_ANONYMOUS_CLIENT_REGISTRATION:-}
       # Registration is closed once the admin exists; set true to reopen it.
       - SIGNUPS_ENABLED=${SIGNUPS_ENABLED:-}
+      # Set false to refuse custom providers on private addresses.
+      - ALLOW_PRIVATE_PROVIDER_URLS=${ALLOW_PRIVATE_PROVIDER_URLS:-}
       # Defaults to the host-installed Ollama. Override in .env if your
       # Ollama runs elsewhere (e.g. on another host on your LAN).
       - OLLAMA_HOST=${OLLAMA_HOST:-http://host.docker.internal:11434}

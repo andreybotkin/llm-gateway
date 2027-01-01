@@ -29,7 +29,7 @@ import { ProviderService } from '../routing-core/provider.service';
 import { RoutingCacheService } from '../routing-core/routing-cache.service';
 import { CreateCustomProviderDto, UpdateCustomProviderDto } from '../dto/custom-provider.dto';
 import { validatePublicUrl } from '../../common/utils/url-validation';
-import { isSelfHosted } from '../../common/utils/detect-self-hosted';
+import { allowPrivateDestinations } from '../../common/utils/private-destinations';
 import { decryptWithAny, getDecryptionSecrets } from '../../common/utils/crypto.util';
 import { ModelPricingCacheService } from '../../model-prices/model-pricing-cache.service';
 import { ModelsDevSyncService } from '../../database/models-dev-sync.service';
@@ -323,7 +323,7 @@ export class CustomProviderService {
     if (alias && dto.alias !== undefined) this.assertAliasAvailable(alias, allForTenant);
 
     try {
-      await validatePublicUrl(dto.base_url, { allowPrivate: isSelfHosted() });
+      await validatePublicUrl(dto.base_url, { allowPrivate: allowPrivateDestinations() });
     } catch (err) {
       throw new BadRequestException((err as Error).message);
     }
@@ -431,7 +431,7 @@ export class CustomProviderService {
 
     if (dto.base_url !== undefined) {
       try {
-        await validatePublicUrl(dto.base_url, { allowPrivate: isSelfHosted() });
+        await validatePublicUrl(dto.base_url, { allowPrivate: allowPrivateDestinations() });
       } catch (err) {
         throw new BadRequestException((err as Error).message);
       }
@@ -578,7 +578,7 @@ export class CustomProviderService {
     providerName?: string,
   ): Promise<CustomProviderModel[]> {
     try {
-      await validatePublicUrl(baseUrl, { allowPrivate: isSelfHosted() });
+      await validatePublicUrl(baseUrl, { allowPrivate: allowPrivateDestinations() });
     } catch (err) {
       throw new BadRequestException((err as Error).message);
     }

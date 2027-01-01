@@ -11,7 +11,7 @@ import {
   resolveEndpointKey,
 } from './provider-endpoints';
 import { validatePublicUrl } from '../../common/utils/url-validation';
-import { isSelfHosted } from '../../common/utils/detect-self-hosted';
+import { allowPrivateDestinations } from '../../common/utils/private-destinations';
 import { resolveSubscriptionEndpointKey } from './provider-hooks';
 import { isAnthropicHost, mergeAnthropicBeta } from './anthropic-beta';
 import {
@@ -502,7 +502,7 @@ export class ProviderClient {
       // an immediate Autofix retry, because DNS may have rebound in between.
       if (endpoint.requiresSsrfRevalidation) {
         try {
-          await validatePublicUrl(url, { allowPrivate: isSelfHosted() });
+          await validatePublicUrl(url, { allowPrivate: allowPrivateDestinations() });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           throw new Error(`Refusing to forward to disallowed URL: ${message}`);
