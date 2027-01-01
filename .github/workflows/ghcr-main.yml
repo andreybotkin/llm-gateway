@@ -47,8 +47,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:main
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/llm-gateway:latest', github.repository_owner) || '' }}
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/llm-gateway:main', github.repository_owner) || '' }}
             ${{ env.IMAGE }}:sha-${{ github.sha }}
           labels: |
             org.opencontainers.image.version=latest
@@ -66,8 +66,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE }}/vertex-token-refresh:latest
-            ${{ env.IMAGE }}/vertex-token-refresh:main
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/llm-gateway/vertex-token-refresh:latest', github.repository_owner) || '' }}
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/llm-gateway/vertex-token-refresh:main', github.repository_owner) || '' }}
             ${{ env.IMAGE }}/vertex-token-refresh:sha-${{ github.sha }}
           labels: |
             org.opencontainers.image.version=latest
