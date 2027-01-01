@@ -22,9 +22,11 @@ import { AutofixService } from '../routing/autofix/autofix.service';
 import { RouteModelParamsService } from '../routing/model-params/route-model-params.service';
 import { ModelDiscoveryService } from '../model-discovery/model-discovery.service';
 import { PricingSyncService } from '../database/pricing-sync.service';
+import { ProviderCatalogService } from '../model-catalog/provider-catalog.service';
 import { ModelPricesService } from '../model-prices/model-prices.service';
 import { TenantTagsService } from '../tags/tenant-tags.service';
 import { ListViewsService } from '../list-views/list-views.service';
+import { PageLayoutsService } from '../page-layouts/page-layouts.service';
 import { RouteTestService } from '../routing/route-test/route-test.service';
 
 /**
@@ -50,6 +52,7 @@ export interface McpToolDeps {
   resolveAgent: ResolveAgentService;
   headerTiers: HeaderTierService;
   customProviders: CustomProviderService;
+  providerCatalog: ProviderCatalogService;
   autofix: AutofixService;
   routeModelParams: RouteModelParamsService;
   modelDiscovery: ModelDiscoveryService;
@@ -57,6 +60,7 @@ export interface McpToolDeps {
   modelPrices: ModelPricesService;
   tenantTags: TenantTagsService;
   listViews: ListViewsService;
+  pageLayouts: PageLayoutsService;
   routeTest: RouteTestService;
   tenantProviderRepo: Repository<TenantProvider>;
   agentEnabledProviderRepo: Repository<AgentEnabledProvider>;

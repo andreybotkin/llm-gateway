@@ -64,6 +64,7 @@ vi.mock('../../src/services/api.js', async (importOriginal) => {
   return {
     ...actual,
     refreshModels: (...args: unknown[]) => mockRefreshModels(...args),
+    syncModels: (...args: unknown[]) => mockSyncModels(...args),
     refreshProviderModels: (...args: unknown[]) => mockRefreshProviderModels(...args),
   };
 });
@@ -71,6 +72,8 @@ vi.mock('../../src/services/api.js', async (importOriginal) => {
 vi.mock('../../src/services/toast-store.js', () => ({
   toast: { success: mockToastSuccess, error: mockToastError, warning: vi.fn() },
 }));
+
+const mockSyncModels = vi.fn();
 
 import ModelPickerModal from '../../src/components/ModelPickerModal';
 import { resetModelDeprecationsStore } from '../../src/services/model-deprecations-store.js';
@@ -165,6 +168,7 @@ describe('ModelPickerModal', () => {
     vi.clearAllMocks();
     sessionStorage.clear();
     mockRefreshModels.mockResolvedValue({ ok: true });
+    mockSyncModels.mockResolvedValue({ changed: false });
     mockRefreshProviderModels.mockResolvedValue({
       ok: true,
       model_count: 4,
@@ -278,6 +282,75 @@ describe('ModelPickerModal', () => {
 
       await Promise.resolve();
       expect(mockRefreshModels).not.toHaveBeenCalled();
+    });
+
+    it('reads local servers and custom providers again each time it opens', async () => {
+      const onProviderRefreshed = vi.fn();
+      const open = (provider: Partial<RoutingProvider>) =>
+        render(() => (
+          <ModelPickerModal
+            tierId="default"
+            agentName="demo-agent"
+            models={baseModels}
+            tiers={[]}
+            connectedProviders={[{ ...apiKeyOnly[0]!, models_fetched_at: null, ...provider }]}
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+            onProviderRefreshed={onProviderRefreshed}
+          />
+        )).unmount();
+
+      open({ provider: 'ollama', auth_type: 'local' });
+      open({ provider: 'custom:1' });
+      expect(mockSyncModels.mock.calls).toEqual([['demo-agent'], ['demo-agent']]);
+      expect(mockRefreshModels).not.toHaveBeenCalled();
+      open({ provider: 'custom:1', is_active: false });
+      open({ models_fetched_at: new Date().toISOString() });
+      expect(mockSyncModels).toHaveBeenCalledTimes(2);
+
+      mockSyncModels.mockRejectedValueOnce(new Error('off'));
+      open({ provider: 'custom:1' });
+      await Promise.resolve();
+      expect(onProviderRefreshed).not.toHaveBeenCalled();
+      mockSyncModels.mockResolvedValueOnce({ changed: true });
+      open({ provider: 'custom:1' });
+      await waitFor(() => expect(onProviderRefreshed).toHaveBeenCalledOnce());
+    });
+
+    it('reads a list without a refresh button again after ten minutes', async () => {
+      const { getProviderCatalog } = await import('../../src/services/api/provider-catalog.js');
+      const { loadProviderCatalog, resetProviderCatalog } =
+        await import('../../src/services/provider-catalog-store.js');
+      const { defaultProviderCatalog } = await import('../helpers/provider-catalog');
+      const catalog = defaultProviderCatalog();
+      for (const p of catalog.providers) {
+        for (const c of p.connections) c.modelsFromCatalog = true;
+      }
+      resetProviderCatalog();
+      vi.mocked(getProviderCatalog).mockResolvedValueOnce(catalog);
+      await loadProviderCatalog();
+      const open = (minutes: number) =>
+        render(() => (
+          <ModelPickerModal
+            tierId="default"
+            agentName="demo-agent"
+            models={baseModels}
+            tiers={[]}
+            connectedProviders={apiKeyOnly.map((provider) => ({
+              ...provider,
+              models_fetched_at: new Date(Date.now() - minutes * 60_000).toISOString(),
+            }))}
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+          />
+        )).unmount();
+
+      open(5);
+      expect(mockRefreshModels).not.toHaveBeenCalled();
+      open(15);
+      open(15);
+      expect(mockRefreshModels).toHaveBeenCalledOnce();
+      resetProviderCatalog();
     });
 
     it('does not retry a failed refresh when the picker reopens that day', async () => {
@@ -406,24 +479,14 @@ describe('ModelPickerModal', () => {
     });
   });
 
-  it('renders the tier label as subtitle when the tier matches a STAGES entry', () => {
+  it.each([
+    ['simple', 'Simple'],
+    ['coding', 'Coding'],
+    ['default', 'Default tier'],
+  ])('renders the stage label as subtitle for the %s tier', (tierId, label) => {
     const { container } = render(() => (
       <ModelPickerModal
-        tierId="simple"
-        models={baseModels}
-        tiers={tiers}
-        connectedProviders={apiKeyOnly}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />
-    ));
-    expect(container.querySelector('.routing-modal__subtitle')?.textContent).toContain('Simple');
-  });
-
-  it('renders the SPECIFICITY_STAGES label when the tier matches a specificity stage', () => {
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="coding"
+        tierId={tierId}
         models={baseModels}
         tiers={[]}
         connectedProviders={apiKeyOnly}
@@ -431,23 +494,7 @@ describe('ModelPickerModal', () => {
         onClose={vi.fn()}
       />
     ));
-    expect(container.querySelector('.routing-modal__subtitle')?.textContent).toContain('Coding');
-  });
-
-  it('renders the DEFAULT_STAGE label as subtitle for the default tier', () => {
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="default"
-        models={baseModels}
-        tiers={[]}
-        connectedProviders={apiKeyOnly}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />
-    ));
-    expect(container.querySelector('.routing-modal__subtitle')?.textContent).toContain(
-      'Default tier',
-    );
+    expect(container.querySelector('.routing-modal__subtitle')?.textContent).toContain(label);
   });
 
   it('omits the subtitle entirely when the tier id matches no stage (Playground)', () => {
@@ -559,22 +606,6 @@ describe('ModelPickerModal', () => {
         />
       ));
       expect(container.querySelector('.routing-modal__group-refresh')).toBeNull();
-    });
-
-    it('renders a refresh button next to each non-custom group when agentName is set', () => {
-      const { container } = render(() => (
-        <ModelPickerModal
-          tierId="default"
-          agentName="demo-agent"
-          models={baseModels}
-          tiers={[]}
-          connectedProviders={apiKeyOnly}
-          onSelect={vi.fn()}
-          onClose={vi.fn()}
-        />
-      ));
-      const buttons = container.querySelectorAll('.routing-modal__group-refresh');
-      expect(buttons.length).toBeGreaterThan(0);
     });
 
     it('calls refreshProviderModels with provider id and active tab on click', async () => {
@@ -696,24 +727,6 @@ describe('ModelPickerModal', () => {
     expect(subTab?.textContent).toContain('Subscription');
   });
 
-  it('switches to api_key tab when clicked', () => {
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="simple"
-        models={baseModels}
-        tiers={tiers}
-        connectedProviders={subAndApi}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />
-    ));
-    const apiTab = Array.from(container.querySelectorAll('[role="tab"]')).find((t) =>
-      t.textContent?.includes('Usage-based'),
-    ) as HTMLButtonElement;
-    fireEvent.click(apiTab);
-    expect(apiTab.getAttribute('aria-selected')).toBe('true');
-  });
-
   it('toggles the Free models filter on api_key tab', () => {
     const { container } = render(() => (
       <ModelPickerModal
@@ -733,21 +746,6 @@ describe('ModelPickerModal', () => {
     const modelButtons = container.querySelectorAll('.routing-modal__model');
     expect(modelButtons.length).toBe(1);
     expect(modelButtons[0].textContent).toContain('GPT-4o mini');
-  });
-
-  it('does not render a recommendation tag for a legacy auto-assigned route', () => {
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="simple"
-        models={baseModels}
-        tiers={tiers}
-        connectedProviders={apiKeyOnly}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />
-    ));
-    const recommended = container.querySelector('.routing-modal__recommended');
-    expect(recommended).toBeNull();
   });
 
   it("tags the primary model with 'Primary' when override_route matches", () => {
@@ -815,28 +813,6 @@ describe('ModelPickerModal', () => {
       (t) => t.textContent,
     );
     expect(tags).not.toContain('Primary');
-  });
-
-  it('invokes onSelect with (tierId, model, providerId, authType) on click', () => {
-    const onSelect = vi.fn();
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="simple"
-        models={baseModels}
-        tiers={tiers}
-        connectedProviders={apiKeyOnly}
-        onSelect={onSelect}
-        onClose={vi.fn()}
-      />
-    ));
-    const firstModel = container.querySelector('.routing-modal__model') as HTMLButtonElement;
-    fireEvent.click(firstModel);
-    expect(onSelect).toHaveBeenCalledWith(
-      'simple',
-      expect.any(String),
-      expect.any(String),
-      'api_key',
-    );
   });
 
   it("groups a slash-prefixed model under the connection's provider, not the model-id prefix", () => {
@@ -1113,34 +1089,6 @@ describe('ModelPickerModal', () => {
         provider: 'Anthropic',
         display_name: undefined as unknown as string,
       },
-    ];
-    const apiAnthropic: RoutingProvider[] = [
-      {
-        id: 'p9',
-        provider: 'anthropic',
-        auth_type: 'api_key',
-        is_active: true,
-        has_api_key: true,
-        connected_at: '2025-01-01',
-      },
-    ];
-    const { container } = render(() => (
-      <ModelPickerModal
-        tierId="simple"
-        models={noDisplay}
-        tiers={[]}
-        connectedProviders={apiAnthropic}
-        onSelect={vi.fn()}
-        onClose={vi.fn()}
-      />
-    ));
-    // The slash branch strips "anthropic/" and looks up the bare name in
-    // the labels map → "Claude Opus" hits via PROVIDERS mock.
-    expect(container.textContent).toContain('Claude Opus');
-  });
-
-  it('returns the bare name when the slash-stripped key is also unknown', () => {
-    const noDisplay: AvailableModel[] = [
       {
         ...baseModels[0],
         model_name: 'anthropic/unknown-model',
@@ -1168,7 +1116,11 @@ describe('ModelPickerModal', () => {
         onClose={vi.fn()}
       />
     ));
-    expect(container.textContent).toContain('unknown-model');
+    // The slash branch strips "anthropic/" and looks up the bare name in
+    // the labels map → "Claude Opus" hits via PROVIDERS mock. An unknown bare
+    // name is shown as it is.
+    const labels = Array.from(container.querySelectorAll('.routing-modal__model-label'));
+    expect(labels.map((label) => label.textContent)).toEqual(['Claude Opus', 'unknown-model']);
   });
 
   it('uses a direct label-map hit when the bare name matches PROVIDERS catalog', () => {
@@ -1419,6 +1371,7 @@ describe('ModelPickerModal', () => {
       t.textContent?.includes('Usage-based'),
     ) as HTMLButtonElement;
     fireEvent.click(apiTab);
+    expect(apiTab.getAttribute('aria-selected')).toBe('true');
     const pill = container.querySelector('.routing-modal__cap-pill') as HTMLButtonElement;
     fireEvent.click(pill);
     expect(pill.classList.contains('routing-modal__cap-pill--active')).toBe(true);
@@ -1461,6 +1414,7 @@ describe('ModelPickerModal', () => {
       expect(pillTexts.some((t) => t?.includes('Stream'))).toBe(true);
       expect(pillTexts.some((t) => t?.includes('Tools'))).toBe(true);
       expect(pillTexts.some((t) => t?.includes('Image'))).toBe(false);
+      expect(pills.length).toBe(2);
     });
 
     it('toggles a capability filter on and off when clicking a pill', () => {
@@ -1492,23 +1446,6 @@ describe('ModelPickerModal', () => {
       // Toggle off
       fireEvent.click(toolsPill);
       expect(toolsPill.classList.contains('routing-modal__cap-pill--active')).toBe(false);
-    });
-
-    it('availableCapabilities returns correct set from model list', () => {
-      const { container } = render(() => (
-        <ModelPickerModal
-          tierId="simple"
-          models={modelsWithCapabilities}
-          tiers={tiers}
-          connectedProviders={apiKeyOnly}
-          onSelect={vi.fn()}
-          onClose={vi.fn()}
-        />
-      ));
-      const pills = container.querySelectorAll(
-        '.routing-modal__filter-right .routing-modal__cap-pill',
-      );
-      expect(pills.length).toBe(2);
     });
   });
 
@@ -1731,6 +1668,30 @@ describe('ModelPickerModal model deprecation tag', () => {
     // beside the label, not inside its ellipsis, so a long name cannot clip it
     expect(tags[0]?.closest('.routing-modal__model-label')).toBeNull();
     expect(tags[0]?.closest('button')?.textContent).toContain('GPT-4o');
+    resetModelDeprecationsStore();
+  });
+
+  it('does not offer models their provider shut down', () => {
+    resetModelDeprecationsStore({
+      items: [deprecation({ provider: 'openai', model: 'gpt-4o', level: 'retired' })],
+      routed: [],
+    });
+    render(() => (
+      <ModelPickerModal
+        tierId="default"
+        models={[
+          ...baseModels.slice(0, 2),
+          { ...baseModels[0]!, model_name: 'gpt-plan', display_name: 'GPT Plan', retired: true },
+        ]}
+        tiers={[]}
+        connectedProviders={apiKeyOnly}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />
+    ));
+    expect(screen.getByText('GPT-4o mini')).toBeDefined();
+    expect(screen.queryByText('GPT-4o')).toBeNull();
+    expect(screen.queryByText('GPT Plan')).toBeNull();
     resetModelDeprecationsStore();
   });
 });

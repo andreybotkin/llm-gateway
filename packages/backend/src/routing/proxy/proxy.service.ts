@@ -52,6 +52,7 @@ import {
 } from './proxy-types';
 import { ThoughtSignatureCache } from './thought-signature-cache';
 import { ThinkingBlockCache } from './thinking-block-cache';
+import type { DiscoveredModel } from '../../model-discovery/model-fetcher';
 import { AgentModelParamsService } from '../routing-core/agent-model-params.service';
 import { ProviderParamSpecService } from '../routing-core/provider-param-spec.service';
 import { buildFriendlyResponse, getDashboardUrl } from './proxy-friendly-response';
@@ -76,6 +77,7 @@ import { effectiveRoutesForResponseMode } from '../routing-core/response-mode-gu
 import { subscriptionPreferredRoute } from '../routing-core/route-helpers';
 import {
   explicitModelRouteCandidate,
+  openAiModelId,
   OPENAI_MODEL_ID_AUTO,
   routeForOpenAiModelId,
   SUBSCRIPTION_MODEL_SUFFIX,
@@ -843,12 +845,7 @@ export class ProxyService {
     );
     const route = resolved.route;
     if (!route) {
-      return this.retryHealedOnOriginalTransport(
-        healedBody,
-        originalForward,
-        ctx,
-        'no route resolved for the healed model',
-      );
+      return this.retryHealedOnOriginalTransport(healedBody, originalForward, ctx);
     }
     const credentials = await this.resolveCredentials(ctx.agentId, ctx.tenantId, {
       provider: route.provider,
@@ -856,12 +853,7 @@ export class ProxyService {
       provider_key_label: route.keyLabel ?? undefined,
     });
     if (!credentials.ok) {
-      return this.retryHealedOnOriginalTransport(
-        healedBody,
-        originalForward,
-        ctx,
-        'no provider key for the healed model',
-      );
+      return this.retryHealedOnOriginalTransport(healedBody, originalForward, ctx);
     }
     const model = normalizeProviderModel(route.provider, route.model);
     const explicitModelOverride = resolved.explicit_model_override === true;
@@ -905,23 +897,16 @@ export class ProxyService {
    * `cached_models` snapshot, not a genuinely missing provider: the original
    * request already reached a provider over a working connection. Retry the
    * healed body on that same transport and let the provider judge the model,
-   * instead of synthesizing a 502 the caller can't act on. Only a
-   * Manifest-blocked original (no wire transport to reuse) keeps the
-   * synthetic 502.
+   * instead of synthesizing a 502 the caller can't act on.
    */
   private retryHealedOnOriginalTransport(
     healedBody: Record<string, unknown>,
     originalForward: ForwardResult,
     ctx: HealedReforwardContext,
-    reason: string,
   ): Promise<ForwardResult> {
-    if (!originalForward.retryWireBody) {
-      return Promise.resolve(this.autofixReforwardError(reason));
-    }
-    const healedModel = typeof healedBody.model === 'string' ? healedBody.model : ctx.model;
     return this.fallbackService.retryWireBody(originalForward, healedBody, {
       provider: ctx.provider,
-      model: healedModel,
+      model: healedBody.model as string,
       signal: ctx.signal,
       stream: ctx.stream,
       authType: ctx.authType,
@@ -929,21 +914,6 @@ export class ProxyService {
       providerKeyLabel: ctx.keyLabel,
       startProviderAttempt: ctx.startProviderAttempt,
     });
-  }
-
-  /** Synthetic failed forward so a heal that can't be re-routed surfaces the original error. */
-  private autofixReforwardError(reason: string): ForwardResult {
-    return {
-      response: new Response(JSON.stringify({ error: { message: `Autofix: ${reason}` } }), {
-        status: 502,
-        headers: { 'content-type': 'application/json' },
-      }),
-      isGoogle: false,
-      isAnthropic: false,
-      isChatGpt: false,
-      isResponses: false,
-      isCodeAssist: false,
-    };
   }
 
   private validatePayload(body: ProxyRequestOptions['body'], apiMode: ProxyApiMode): void {
@@ -1058,7 +1028,7 @@ export class ProxyService {
    * configured on purpose, and the SDK's `model` field is mandatory, so most
    * agents send a name they cannot change.
    *
-   * Exact catalog matches retain their published provider/auth identity. When
+   * Exact list matches retain their published provider/auth identity. When
    * discovery has not learned the model yet, a provider-qualified or
    * provider-inferable ID may still route through credentials enabled on this
    * harness; the provider is the authority on whether that model exists.
@@ -1079,24 +1049,22 @@ export class ProxyService {
     }
 
     const models = await this.modelDiscovery.getModelsForAgent(tenantId, agentId);
-    const catalogRoute = routeForOpenAiModelId(requestedModel, models);
-    if (catalogRoute) return this.explicitRouting(agentId, tenantId, catalogRoute);
-
-    // A bare ID served by both the subscription and api_key connections of
-    // one provider is not ambiguous: the flat-fee subscription already covers
-    // the request, so route it there instead of silently metering the key.
-    if (!requestedModel.includes('/')) {
-      const preferred = subscriptionPreferredRoute(requestedModel, models);
-      if (preferred) return this.explicitRouting(agentId, tenantId, preferred);
-    }
+    // What the connections list themselves decides first, exactly as if the
+    // model catalog had added nothing to them.
+    const own = models.filter((model) => !model.fromCatalog);
+    let route = listedModelRoute(requestedModel, own);
 
     // A bare ID already present under multiple connections is ambiguous, not
     // undiscovered. Preserve M302 instead of silently picking an auth type.
-    const hasAmbiguousCatalogMatch =
-      !requestedModel.includes('/') && models.some((model) => model.id === requestedModel);
-    const route = hasAmbiguousCatalogMatch
-      ? null
-      : await this.resolveConnectedExplicitModel(agentId, tenantId, requestedModel);
+    const ambiguous =
+      !requestedModel.includes('/') && own.some((model) => model.id === requestedModel);
+    if (!route && !ambiguous) {
+      const published = models.filter((model) => openAiModelId(model) === requestedModel);
+      route =
+        listedModelRoute(requestedModel, published) ??
+        (await this.resolveConnectedExplicitModel(agentId, tenantId, requestedModel)) ??
+        listedModelRoute(requestedModel, models);
+    }
     if (!route) {
       this.logger.warn(
         `Requested model "${requestedModel}" matches no connected provider route for ` +
@@ -1571,4 +1539,16 @@ function sanitizeNullContent(messages: Record<string, unknown>[]): void {
   for (const msg of messages) {
     if (msg && typeof msg === 'object' && msg.content === null) msg.content = '';
   }
+}
+
+/**
+ * The route of a listed model. A bare ID served by both the subscription and
+ * api_key connections of one provider is not ambiguous: the flat-fee
+ * subscription already covers the request, so route it there instead of
+ * silently metering the key.
+ */
+function listedModelRoute(requested: string, models: DiscoveredModel[]): ResolvedRouting['route'] {
+  const exact = routeForOpenAiModelId(requested, models);
+  if (exact || requested.includes('/')) return exact;
+  return subscriptionPreferredRoute(requested, models);
 }

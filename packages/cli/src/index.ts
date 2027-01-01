@@ -9,6 +9,7 @@ import * as agent from './commands/agent';
 import * as provider from './commands/provider';
 import * as tags from './commands/tags';
 import * as view from './commands/view';
+import * as layout from './commands/layout';
 import * as customProvider from './commands/custom-provider';
 import * as routing from './commands/routing';
 import { routingTest } from './commands/routing-test';
@@ -19,6 +20,7 @@ import * as configure from './commands/configure';
 import * as requests from './commands/requests';
 import * as doctorCommand from './commands/doctor';
 import * as modelPrices from './commands/model-prices';
+import * as catalog from './commands/catalog';
 import * as skill from './commands/skill';
 import { CATEGORY_CATALOG } from './provider-catalog.gen';
 
@@ -59,6 +61,13 @@ export const COMMANDS: Record<string, Handler> = {
   'view move': view.viewMove,
   'view reset': view.viewReset,
 
+  'layout show': layout.layoutShow,
+  'layout hide': layout.layoutHide,
+  'layout unhide': layout.layoutUnhide,
+  'layout move': layout.layoutMove,
+  'layout resize': layout.layoutResize,
+  'layout reset': layout.layoutReset,
+
   'provider list': provider.providerList,
   'provider catalog': provider.providerCatalog,
   'provider connect': provider.providerConnect,
@@ -88,6 +97,8 @@ export const COMMANDS: Record<string, Handler> = {
 
   models: models.modelsList,
   'model prices': modelPrices.modelPrices,
+  'catalog status': catalog.catalogStatus,
+  'catalog refresh': catalog.catalogRefresh,
 
   doctor: doctorCommand.doctor,
 
@@ -139,6 +150,15 @@ Dashboard list columns
   mnfst view move <list> <column> --before <column> | --after <column> | --first | --last
   mnfst view reset <list>                              (back to the default columns)
 
+Dashboard page layout
+  mnfst layout show <overview|key_overview>            (key_overview: the Overview of a key, one layout for every key; the blocks a page shows, in order, each with its width out of 12 columns, and the hidden ones)
+  mnfst layout hide <page> <block> | mnfst layout unhide <page> <block>
+    (<block> is an id from layout show, such as chart or model_usage, or a block name;
+     a hidden block keeps its place and its width)
+  mnfst layout move <page> <block> --before <block> | --after <block> | --first | --last
+  mnfst layout resize <page> <block> <span>            (the width in columns out of 12; blocks flow in reading order and wrap)
+  mnfst layout reset <page>                            (back to the default layout)
+
 Providers
   mnfst provider list [--agent <name>]                 (connections; --agent annotates enabled per agent)
   mnfst provider catalog                               (everything connectable: ids + auth types)
@@ -159,6 +179,8 @@ Providers
 Models
   mnfst models <agent> [--provider <p>] [--cost] [--capabilities]   (like /v1/models: bare ids; flags opt into metadata)
   mnfst model prices [--provider <p>]                  (install-wide price list — no agent needed)
+  mnfst catalog status                                 (the model catalog version this install holds and when it last checked)
+  mnfst catalog refresh                                (self-hosted: check for a new catalog version now instead of within 5 min)
 
 Routing readouts + custom-tier lifecycle (route writes go through mnfst agent configure; params set writes model params)
   mnfst routing status <agent>

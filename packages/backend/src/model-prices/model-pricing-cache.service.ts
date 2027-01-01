@@ -11,6 +11,8 @@ import {
   PROVIDER_BY_ID_OR_ALIAS,
 } from '../common/constants/providers';
 import { normalizeProviderName } from 'manifest-shared';
+import { catalogIds } from '../model-catalog/catalog-connection';
+import { ModelCatalogService } from '../model-catalog/model-catalog.service';
 import { ProviderModelRegistryService } from '../model-discovery/provider-model-registry.service';
 import { CustomProvider } from '../entities/custom-provider.entity';
 
@@ -52,8 +54,8 @@ export interface PricingEntry {
   display_name: string | null;
   /** True if confirmed via provider-native API, false if unverified, undefined if no data. */
   validated?: boolean;
-  /** Data source: models.dev (curated), openrouter (broad), or custom (user-defined). */
-  source?: 'models.dev' | 'openrouter' | 'custom';
+  /** Data source: models.dev (curated), openrouter (broad), catalog (Manifest's), or custom (user-defined). */
+  source?: 'models.dev' | 'openrouter' | 'catalog' | 'custom';
 }
 
 @Injectable()
@@ -133,6 +135,9 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
     @Optional()
     @InjectRepository(CustomProvider)
     private readonly customProviderRepo: Repository<CustomProvider> | null = null,
+    @Optional()
+    @Inject(ModelCatalogService)
+    private readonly modelCatalog: ModelCatalogService | null = null,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -251,7 +256,7 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
   /** The named provider's own price for a model, or undefined if it publishes none. */
   private getProviderScoped(modelName: string, provider: string): PricingEntry | undefined {
     const providerId = ModelPricingCacheService.resolveProviderId(provider);
-    if (!providerId) return undefined;
+    if (!providerId) return this.getCatalogPrice(modelName, provider);
 
     // The same model reaches us under several names: bare, vendor-qualified
     // (`anthropic/claude-opus-4-6`, which an agent may send while routing
@@ -276,6 +281,25 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
       if (hit) return hit;
     }
     return undefined;
+  }
+
+  /** The price of a provider the registry does not have, from Manifest's model catalog. */
+  private getCatalogPrice(modelName: string, provider: string): PricingEntry | undefined {
+    const wanted = modelName.toLowerCase();
+    const entry = this.modelCatalog
+      ?.modelsFor(provider.trim(), 'api_key')
+      .find((m) => catalogIds(m).some((id) => id.toLowerCase() === wanted));
+    if (!entry || (entry.inputPricePerToken === null && entry.outputPricePerToken === null)) {
+      return undefined;
+    }
+    return {
+      model_name: modelName,
+      provider: this.modelCatalog!.provider(provider)?.name ?? provider,
+      input_price_per_token: entry.inputPricePerToken,
+      output_price_per_token: entry.outputPricePerToken,
+      display_name: entry.name,
+      source: 'catalog',
+    };
   }
 
   getAll(): PricingEntry[] {
@@ -314,10 +338,6 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
     }
 
     const slashIdx = openRouterId.indexOf('/');
-    if (slashIdx <= 0) {
-      return { provider: 'OpenRouter', canonical: openRouterId, providerId: null };
-    }
-
     const prefix = openRouterId.substring(0, slashIdx);
     const providerDisplayName = OPENROUTER_PREFIX_TO_PROVIDER.get(prefix);
     if (providerDisplayName) {
@@ -385,17 +405,6 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
         if (!hasRealPricing || !isZeroPricing) {
           this.cache.set(model.id, pricingEntry);
         }
-        // The OpenRouter-prefixed key keeps OpenRouter's own entry: pricing
-        // follows transport, and OpenRouter bills its flat rate regardless of
-        // the lab's peak-hour schedule — so only make sure no time tiers ride
-        // along, never overwrite the OR prices with the lab's.
-        for (const prefix of registryEntry.openRouterPrefixes) {
-          const prefixedKey = `${prefix}/${model.id}`;
-          const orEntry = this.cache.get(prefixedKey);
-          if (orEntry) {
-            this.cache.set(prefixedKey, { ...orEntry, time_tiers: null });
-          }
-        }
         count++;
       }
     }
@@ -427,6 +436,32 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
       return;
     }
 
+    const count = this.indexCustomPrices(rows);
+    if (count > 0) {
+      this.logger.log(`Loaded ${count} custom provider pricing entries`);
+    }
+  }
+
+  /**
+   * Re-read one tenant's custom provider prices. Runs on every instance when a
+   * routing invalidation reaches it, so a price saved elsewhere applies here.
+   */
+  async reloadCustomPrices(tenantId: string): Promise<void> {
+    if (!this.customProviderRepo) return;
+    try {
+      const rows = await this.customProviderRepo.find({ where: { tenant_id: tenantId } });
+      const prefixes = rows.map((cp) => `custom:${cp.id}/`);
+      if (prefixes.length === 0) return;
+      for (const key of this.cache.keys()) {
+        if (prefixes.some((prefix) => key.startsWith(prefix))) this.cache.delete(key);
+      }
+      this.indexCustomPrices(rows);
+    } catch (err) {
+      this.logger.warn(`Failed to reload custom provider pricing: ${(err as Error).message}`);
+    }
+  }
+
+  private indexCustomPrices(rows: CustomProvider[]): number {
     let count = 0;
     for (const cp of rows) {
       if (!Array.isArray(cp.models)) continue;
@@ -455,10 +490,7 @@ export class ModelPricingCacheService implements OnApplicationBootstrap {
         count++;
       }
     }
-
-    if (count > 0) {
-      this.logger.log(`Loaded ${count} custom provider pricing entries`);
-    }
+    return count;
   }
 
   private resolveValidated(providerId: string | null, canonical: string): boolean | undefined {

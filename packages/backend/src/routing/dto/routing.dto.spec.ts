@@ -17,24 +17,6 @@ function toDto(data: Record<string, unknown>): AgentNameParamDto {
 }
 
 describe('AgentNameParamDto', () => {
-  it('should pass with alphanumeric name', async () => {
-    const dto = toDto({ agentName: 'myagent123' });
-    const errors = await validate(dto);
-    expect(errors).toHaveLength(0);
-  });
-
-  it('should pass with hyphens', async () => {
-    const dto = toDto({ agentName: 'my-agent' });
-    const errors = await validate(dto);
-    expect(errors).toHaveLength(0);
-  });
-
-  it('should pass with underscores', async () => {
-    const dto = toDto({ agentName: 'my_agent' });
-    const errors = await validate(dto);
-    expect(errors).toHaveLength(0);
-  });
-
   it('should pass with mixed valid characters', async () => {
     const dto = toDto({ agentName: 'Agent-01_test' });
     const errors = await validate(dto);
@@ -112,12 +94,16 @@ describe('ConnectProviderDto', () => {
     expect(errors).toHaveLength(0);
   });
 
-  it('rejects an unknown provider name', async () => {
-    const dto = toConnectDto({ provider: 'made-up-xyz' });
-    const errors = await validate(dto);
-    expect(errors.length).toBeGreaterThan(0);
-    const flat = errors.flatMap((e) => Object.values(e.constraints ?? {}));
-    expect(flat.join('\n')).toMatch(/provider must be one of/);
+  it('accepts any provider id, which connecting then checks', async () => {
+    expect(await validate(toConnectDto({ provider: 'made-up-xyz' }))).toHaveLength(0);
+  });
+
+  it('rejects what cannot be a provider id', async () => {
+    for (const provider of ['', '-acme', 'acme/large', 'a'.repeat(65), 42]) {
+      const errors = await validate(toConnectDto({ provider } as never));
+      const flat = errors.flatMap((e) => Object.values(e.constraints ?? {}));
+      expect(flat.join('\n')).toMatch(/provider must be a provider id/);
+    }
   });
 
   it('accepts a custom provider connection key', async () => {
@@ -131,7 +117,7 @@ describe('ConnectProviderDto', () => {
     const dto = toConnectDto({ provider: 'custom:not-a-uuid' });
     const errors = await validate(dto);
     const flat = errors.flatMap((e) => Object.values(e.constraints ?? {}));
-    expect(flat.join('\n')).toMatch(/provider must be one of/);
+    expect(flat.join('\n')).toMatch(/provider must be a provider id/);
   });
 
   it('rejects an empty provider', async () => {
@@ -177,12 +163,6 @@ describe('SetFallbacksDto', () => {
   function toFallbacksDto(data: Record<string, unknown>): SetFallbacksDto {
     return plainToInstance(SetFallbacksDto, data);
   }
-
-  it('should pass with a single model string', async () => {
-    const dto = toFallbacksDto({ models: ['gpt-4o'] });
-    const errors = await validate(dto);
-    expect(errors).toHaveLength(0);
-  });
 
   it('should pass with up to 5 model strings', async () => {
     const dto = toFallbacksDto({

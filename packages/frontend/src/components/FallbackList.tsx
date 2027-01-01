@@ -11,8 +11,7 @@ import {
   type RoutingProvider,
 } from '../services/api.js';
 import { customProviderColor } from '../services/formatters.js';
-import { getModelLabel } from '../services/provider-utils.js';
-import { PROVIDERS } from '../services/providers.js';
+import { getProvider, getModelLabel } from '../services/provider-utils.js';
 import {
   resolveProviderId,
   stripCustomPrefix,
@@ -26,6 +25,7 @@ import { providerIcon, customProviderLogo } from './ProviderIcon.js';
 import ModelParamsAffordance from './ModelParamsAffordance.jsx';
 import RouteKeyChip from './RouteKeyChip.js';
 import ModelDeprecationTag from './ModelDeprecationTag.jsx';
+import { CloseIcon } from './icons.jsx';
 import { modelParamsScopeForTier } from 'manifest-shared';
 
 interface FallbackListProps {
@@ -240,7 +240,7 @@ const FallbackList: Component<FallbackListProps> = (props) => {
 
   const providerTitle = (providerId: string | undefined, authType: string | null): string => {
     if (!providerId) return '';
-    const provDef = PROVIDERS.find((p) => p.id === providerId);
+    const provDef = getProvider(providerId);
     const name = provDef?.name ?? providerId;
     const method = authType === 'subscription' ? 'Subscription' : 'API Key';
     return `${name} (${method})`;
@@ -363,7 +363,6 @@ const FallbackList: Component<FallbackListProps> = (props) => {
     if (fromIndex === null || toSlot === null) return;
 
     const insertAt = toSlot > fromIndex ? toSlot - 1 : toSlot;
-    if (insertAt === fromIndex) return;
 
     const original = [...props.fallbacks];
     const originalRoutes = props.fallbackRoutes ? [...props.fallbackRoutes] : null;
@@ -577,20 +576,7 @@ const FallbackList: Component<FallbackListProps> = (props) => {
                         {removingIndex() === i() ? (
                           <span class="spinner" style="width: 10px; height: 10px;" />
                         ) : (
-                          <svg
-                            width="12"
-                            height="12"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2.5"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M18 6 6 18" />
-                            <path d="m6 6 12 12" />
-                          </svg>
+                          <CloseIcon size={12} strokeWidth={2.5} />
                         )}
                       </button>
                     </Show>

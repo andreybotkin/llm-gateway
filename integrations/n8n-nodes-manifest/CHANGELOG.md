@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5
+
+- Call the product Manifest in the package description, and point the `repository` and `bugs` URLs and the node documentation links at `mnfst/manifest` after the repository rename. The credential documentation link moves to `https://manifest.build/docs/introduction/`.
+- README: the Base URL is the URL of your own Manifest. Manifest Cloud is closed to new accounts.
+- Fix the build of the Chat Model node against the current `@n8n/ai-node-sdk`.
+
 ## 0.2.4
 
 - Describe Manifest as the Manifest LLM Gateway in the package description, keywords (`llm-gateway` replaces `model-router`), README and the Chat Model's model field help text.

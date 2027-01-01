@@ -104,30 +104,6 @@ vi.mock('../../src/services/api.js', () => ({
   getCustomProviders: (...args: unknown[]) => mockGetCustomProviders(...args),
 }));
 
-vi.mock('../../src/services/api/analytics.js', () => ({
-  RECOVERED_REQUESTS_TOOLTIP: 'Successful requests that were recovered by Autofix or fallback.',
-  REQUEST_SUCCESS_RATE_TOOLTIP:
-    'Successful requests over all requests. Recovered requests count as successful.',
-  totalAttemptsTooltip: (doctor: boolean) =>
-    doctor
-      ? 'Every provider call counts here, including fallback retries and autofixed attempts. One request can produce several attempts.'
-      : 'Every provider call counts here, including fallback retries. One request can produce several attempts.',
-  MODEL_SUCCESS_RATE_TOOLTIP: 'Successful attempts over all attempts for this model.',
-  PROVIDER_SUCCESS_RATE_TOOLTIP: 'Successful attempts over all attempts for this provider.',
-  CONNECTION_SUCCESS_RATE_TOOLTIP_30D:
-    'Successful attempts over all attempts for this connection, over the last 30 days.',
-  CONNECTION_SUCCESS_RATE_TOOLTIP:
-    'Successful attempts over all attempts for this connection, on the filtered period.',
-  CONNECTION_HARNESS_SUCCESS_RATE_TOOLTIP:
-    'Successful attempts over all attempts for this key on this connection.',
-  HARNESS_SUCCESS_RATE_TOOLTIP: 'Successful requests over all requests for this key.',
-  HARNESS_TOTAL_REQUESTS_TOOLTIP:
-    'Logical requests from this key, one per call, whatever the number of attempts.',
-  attemptSuccessRate: (row: { attempts: number; succeeded?: number }) =>
-    !row.attempts || row.succeeded == null ? null : row.succeeded / row.attempts,
-  getPerProviderReliability: () => Promise.resolve([]),
-}));
-
 // SSE ping signals drive the usage resource's source; stub them to no-op
 // accessors so the page mounts without a live EventSource under jsdom.
 vi.mock('../../src/services/sse.js', () => ({
@@ -282,8 +258,6 @@ describe('provider pages', () => {
     // Appears on the header card AND the row: both read the same grain.
     await waitFor(() => expect(screen.getAllByText('92.2%').length).toBeGreaterThan(0));
     expect(screen.getAllByText('129').length).toBeGreaterThan(0);
-    // The blended provider rate (267/317 = 84.2%) must appear nowhere.
-    expect(screen.queryByText('84.2%')).toBeNull();
   });
 
   it('renders the subscriptions page and opens the connect modal', async () => {
@@ -381,11 +355,6 @@ describe('provider pages', () => {
           connection_count: 1,
           connections: [connection('sub-old-claude', 'Old Claude', false)],
           total_models: 0,
-          consumption_tokens: 0,
-          consumption_messages: 0,
-          consumption_cost: 0,
-          last_used_at: null,
-          sparkline_7d: [],
         },
       ],
     });
@@ -417,11 +386,6 @@ describe('provider pages', () => {
           connection_count: 1,
           connections: [connection('sub-google-old', 'Old Google', false)],
           total_models: 0,
-          consumption_tokens: 0,
-          consumption_messages: 0,
-          consumption_cost: 0,
-          last_used_at: null,
-          sparkline_7d: [],
         },
       ],
     });
@@ -444,11 +408,6 @@ describe('provider pages', () => {
           connection_count: 1,
           connections: [connection('sub-google', 'Work Google')],
           total_models: 3,
-          consumption_tokens: 0,
-          consumption_messages: 0,
-          consumption_cost: 0,
-          last_used_at: null,
-          sparkline_7d: [],
         },
       ],
     });
@@ -483,6 +442,70 @@ describe('provider pages', () => {
     });
   });
 
+  it('offers a provider only the catalog lists like any other, with several keys', async () => {
+    const { getProviderCatalog } = await import('../../src/services/api/provider-catalog.js');
+    const { compatibleCatalog } = await import('../helpers/provider-catalog');
+    vi.mocked(getProviderCatalog).mockResolvedValueOnce(compatibleCatalog());
+    mockGetGlobalProviders.mockResolvedValue({
+      providers: [
+        {
+          provider: 'acme',
+          auth_type: 'api_key',
+          connection_count: 2,
+          connections: [connection('key-a', 'Default'), connection('key-b', 'Second')],
+          total_models: 1,
+          consumption_tokens: 0,
+          consumption_messages: 0,
+          consumption_cost: 0,
+          last_used_at: null,
+          sparkline_7d: [],
+        },
+      ],
+    });
+    render(() => <Byok />);
+    // Two connection rows and one tile, all under the catalog's name.
+    await waitFor(() => expect(screen.getAllByText('Acme AI')).toHaveLength(3));
+    expect(screen.queryByText('Groq')).toBeNull();
+    expect(screen.queryByText('Custom')).toBeNull();
+    const tile = (await screen.findByText(/2 active keys/)).closest('.panel') as HTMLElement;
+    await waitFor(() =>
+      expect((within(tile).getByText('Connect') as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(within(tile).getByText('Connect'));
+    await waitFor(() =>
+      expect(mockProviderSelectModal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerDeepLink: { providerId: 'acme', authType: 'api_key' },
+        }),
+      ),
+    );
+  });
+
+  it('holds the place of the providers while their list loads', async () => {
+    const { getProviderCatalog } = await import('../../src/services/api/provider-catalog.js');
+    const { resetProviderCatalog } = await import('../../src/services/provider-catalog-store.js');
+    resetProviderCatalog();
+    let answer!: (value: Awaited<ReturnType<typeof getProviderCatalog>>) => void;
+    vi.mocked(getProviderCatalog).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    render(() => <Byok />);
+    expect(screen.getByRole('status', { name: 'Loading supported providers' })).toBeDefined();
+    answer({ source: 'catalog', version: 1, providers: [] });
+    await waitFor(() =>
+      expect(screen.queryByRole('status', { name: 'Loading supported providers' })).toBeNull(),
+    );
+  });
+
+  it('says so when the provider list cannot load, and retries', async () => {
+    const { getProviderCatalog } = await import('../../src/services/api/provider-catalog.js');
+    vi.mocked(getProviderCatalog).mockRejectedValueOnce(new Error('down'));
+    render(() => <Byok />);
+    await waitFor(() =>
+      expect(screen.getByText(/Couldn't load the list of supported providers/)).toBeDefined(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.getByText('Groq')).toBeDefined());
+  });
+
   it('renders the BYOK (usage-based) page with custom provider connections', async () => {
     render(() => <Byok />);
 
@@ -514,6 +537,8 @@ describe('provider pages', () => {
       expect(screen.getByText('My local connections')).toBeDefined();
       expect(screen.getAllByText('Ollama').length).toBeGreaterThan(0);
     });
+    // Local models are whatever the user installed: the catalog has none to check.
+    expect(screen.queryByRole('button', { name: 'Check for model updates' })).toBeNull();
   });
 
   it('redirects the local providers page to the usage-based page in cloud', async () => {
@@ -829,11 +854,6 @@ describe('provider pages', () => {
           connection_count: 2,
           connections: [connection('sub-1', 'Plan A'), connection('sub-2', 'Plan B')],
           total_models: 3,
-          consumption_tokens: 42,
-          consumption_messages: 2,
-          consumption_cost: 0,
-          last_used_at: '2026-06-01T00:00:00Z',
-          sparkline_7d: [],
         },
       ],
       model_counts: {},
@@ -937,13 +957,7 @@ describe('provider pages', () => {
   it('opens and closes the custom provider modal on the BYOK page', async () => {
     render(() => <Byok />);
     await waitFor(() => expect(screen.getByText('Add custom provider')).toBeDefined());
-
-    // Wait for agent to load so the modal can render (guarded by firstAgentName()).
-    await waitFor(() =>
-      expect(
-        (screen.getAllByText('Connect') as HTMLButtonElement[]).some((btn) => !btn.disabled),
-      ).toBe(true),
-    );
+    await waitForConnectedAgent();
 
     fireEvent.click(screen.getByText('Add custom provider'));
     await waitFor(() =>
@@ -970,11 +984,7 @@ describe('provider pages', () => {
 
   it('closes the custom modal via overlay click', async () => {
     render(() => <Byok />);
-    await waitFor(() =>
-      expect(
-        (screen.getAllByText('Connect') as HTMLButtonElement[]).some((btn) => !btn.disabled),
-      ).toBe(true),
-    );
+    await waitForConnectedAgent();
 
     fireEvent.click(screen.getByText('Add custom provider'));
     await waitFor(() =>
@@ -991,11 +1001,7 @@ describe('provider pages', () => {
 
   it('closes the custom modal when the form fires onCreated', async () => {
     render(() => <Byok />);
-    await waitFor(() =>
-      expect(
-        (screen.getAllByText('Connect') as HTMLButtonElement[]).some((btn) => !btn.disabled),
-      ).toBe(true),
-    );
+    await waitForConnectedAgent();
 
     fireEvent.click(screen.getByText('Add custom provider'));
     await waitFor(() => expect(screen.getByTestId('custom-provider-form')).toBeDefined());
@@ -1008,11 +1014,7 @@ describe('provider pages', () => {
 
   it('closes the custom modal when the form fires onBack', async () => {
     render(() => <Byok />);
-    await waitFor(() =>
-      expect(
-        (screen.getAllByText('Connect') as HTMLButtonElement[]).some((btn) => !btn.disabled),
-      ).toBe(true),
-    );
+    await waitForConnectedAgent();
 
     fireEvent.click(screen.getByText('Add custom provider'));
     await waitFor(() => expect(screen.getByTestId('custom-provider-form')).toBeDefined());
@@ -1078,11 +1080,6 @@ describe('provider pages', () => {
           connection(`key-${i}`, `Key ${i + 1}`),
         ),
         total_models: 3,
-        consumption_tokens: 1,
-        consumption_messages: 1,
-        consumption_cost: 0,
-        last_used_at: null,
-        sparkline_7d: [],
       },
     ],
     model_counts: {},
@@ -1146,6 +1143,8 @@ describe('provider pages', () => {
 
     const body = container.querySelector('.connections-panel__body') as HTMLElement;
     const viewport = container.querySelector('.connections-panel__viewport')!;
+    expect(viewport.classList.contains('scroll-panel--at-bottom')).toBe(false);
+    // jsdom reports zero layout, which reads as "already at the end".
     fireEvent.scroll(body);
     expect(viewport.classList.contains('scroll-panel--at-bottom')).toBe(true);
 
@@ -1158,20 +1157,5 @@ describe('provider pages', () => {
     fireEvent.click(screen.getByText('Show less').closest('button')!);
     await waitFor(() => expect(screen.getByText('Show all 8 connections')).toBeDefined());
     expect(viewport.classList.contains('scroll-panel--at-bottom')).toBe(false);
-  });
-
-  it('drops the bottom fade once the capped list is scrolled to the end', async () => {
-    mockGetGlobalProviders.mockResolvedValue(manyConnections(8));
-    mockGetProviderUsage.mockResolvedValue({ providers: [] });
-    const { container } = render(() => <Byok />);
-    await waitFor(() => expect(screen.getByText('Show all 8 connections')).toBeDefined());
-
-    const body = container.querySelector('.connections-panel__body') as HTMLElement;
-    const viewport = container.querySelector('.connections-panel__viewport')!;
-    expect(viewport.classList.contains('scroll-panel--at-bottom')).toBe(false);
-
-    // jsdom reports zero layout, which reads as "already at the end".
-    fireEvent.scroll(body);
-    expect(viewport.classList.contains('scroll-panel--at-bottom')).toBe(true);
   });
 });

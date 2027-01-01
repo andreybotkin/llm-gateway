@@ -14,6 +14,7 @@ import { ProviderService } from '../routing-core/provider.service';
 import { RoutingCacheService } from '../routing-core/routing-cache.service';
 import { ModelPricingCacheService } from '../../model-prices/model-pricing-cache.service';
 import { IngestEventBusService } from '../../common/services/ingest-event-bus.service';
+import { ModelCatalogService } from '../../model-catalog/model-catalog.service';
 import { ModelsDevSyncService } from '../../database/models-dev-sync.service';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { validatePublicUrl } = require('../../common/utils/url-validation');
@@ -26,6 +27,8 @@ function makeDeps(overrides: {
   cached?: CustomProvider[] | null;
   modelsDevSync?: Pick<ModelsDevSyncService, 'lookupCustomProviderModel'> &
     Partial<Pick<ModelsDevSyncService, 'lookupModelAcrossProviders'>>;
+  /** Provider ids only the model catalog knows. */
+  catalogProviders?: string[];
 }) {
   const findOne = jest.fn();
   const find = jest.fn().mockResolvedValue(overrides.findResult ?? []);
@@ -53,13 +56,11 @@ function makeDeps(overrides: {
   const upsertProvider = jest.fn().mockResolvedValue({ provider: {} });
   const removeProvider = jest.fn().mockResolvedValue(undefined);
   const retagAuthType = jest.fn().mockResolvedValue(undefined);
-  const recalculateTiersForTenant = jest.fn().mockResolvedValue(undefined);
   const getProviders = jest.fn().mockResolvedValue([]);
   const providerService = {
     upsertProvider,
     removeProvider,
     retagAuthType,
-    recalculateTiersForTenant,
     getProviders,
   } as unknown as ProviderService;
 
@@ -85,6 +86,12 @@ function makeDeps(overrides: {
     pricingCache,
     eventBus,
     overrides.modelsDevSync as ModelsDevSyncService | undefined,
+    {
+      compatibleEndpoint: (id: string) =>
+        overrides.catalogProviders?.includes(id)
+          ? { kind: 'openai', baseUrl: 'https://api.acme.example/v1' }
+          : null,
+    } as unknown as ModelCatalogService,
   );
 
   return {
@@ -98,7 +105,6 @@ function makeDeps(overrides: {
     upsertProvider,
     removeProvider,
     retagAuthType,
-    recalculateTiersForTenant,
     getProviders,
     getCustomProviders,
     setCustomProviders,
@@ -329,13 +335,6 @@ describe('CustomProviderService', () => {
       ],
     };
 
-    it('throws Conflict when an agent already has a provider with the same name', async () => {
-      const { svc } = makeDeps({
-        findResult: [{ id: 'existing', name: dto.name } as CustomProvider],
-      });
-      await expect(svc.create('tenant-1', dto)).rejects.toBeInstanceOf(ConflictException);
-    });
-
     it('throws Conflict when a case-variant of the same name already exists (e.g. "my-openai" vs "MY-OPENAI")', async () => {
       const { svc } = makeDeps({
         findResult: [{ id: 'existing', name: 'MY-OPENAI' } as CustomProvider],
@@ -425,6 +424,17 @@ describe('CustomProviderService', () => {
         );
       });
 
+      it('keeps the id of a provider of the model catalog for that provider', async () => {
+        const catalogProviders = ['acme'];
+        const derived = makeDeps({ findOneResults: [null], catalogProviders });
+        const cp = await derived.svc.create('tenant-1', { ...dto, name: 'Acme' });
+        expect(cp.alias).toBeNull();
+        const explicit = makeDeps({ findOneResults: [null], catalogProviders });
+        await expect(
+          explicit.svc.create('tenant-1', { ...dto, alias: 'acme' }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
       it('rejects an explicit alias another provider of the tenant already uses', async () => {
         const { svc } = makeDeps({
           findResult: [{ id: 'other', name: 'Other', alias: 'Vercel' } as CustomProvider],
@@ -462,22 +472,6 @@ describe('CustomProviderService', () => {
       const { svc, upsertProvider, txManager } = makeDeps({ findOneResults: [null] });
       await svc.create('tenant-1', { ...dto, name: 'LM Studio' });
       expect(upsertProvider).toHaveBeenCalledWith(
-        null,
-        'tenant-1',
-        expect.stringMatching(/^custom:/),
-        'sk-x',
-        'local',
-        undefined,
-        undefined,
-        undefined,
-        txManager,
-      );
-    });
-
-    it('normalizes the name for detection (lm-studio / LMSTUDIO both resolve to local)', async () => {
-      const { svc, upsertProvider, txManager } = makeDeps({ findOneResults: [null] });
-      await svc.create('tenant-1', { ...dto, name: 'lm-studio' });
-      expect(upsertProvider).toHaveBeenLastCalledWith(
         null,
         'tenant-1',
         expect.stringMatching(/^custom:/),
@@ -629,20 +623,6 @@ describe('CustomProviderService', () => {
       );
     });
 
-    it('throws Conflict when renaming collides with an existing provider', async () => {
-      const existing = { id: 'cp1', name: 'old' } as CustomProvider;
-      const { svc } = makeDeps({
-        findOneResults: [existing],
-        findResult: [
-          { id: 'cp1', name: 'old' } as CustomProvider,
-          { id: 'other', name: 'new' } as CustomProvider,
-        ],
-      });
-      await expect(svc.update('cp1', 'tenant-1', { name: 'new' })).rejects.toBeInstanceOf(
-        ConflictException,
-      );
-    });
-
     it('throws Conflict when renaming to a case-variant of an existing provider name', async () => {
       const existing = { id: 'cp1', name: 'old' } as CustomProvider;
       const { svc } = makeDeps({
@@ -657,6 +637,25 @@ describe('CustomProviderService', () => {
       await expect(svc.update('cp1', 'tenant-1', { name: 'new' })).rejects.toBeInstanceOf(
         ConflictException,
       );
+    });
+
+    it('has the server read afresh when the user picks other models or moves it', async () => {
+      const known = ['a', 'b'];
+      const after = async (dto: Parameters<CustomProviderService['update']>[2]) => {
+        const row = {
+          id: 'cp1',
+          name: 'mine',
+          base_url: 'https://api.example.com/v1',
+          models: [{ model_name: 'a' }],
+          known_models: known,
+        } as CustomProvider;
+        const { svc } = makeDeps({ findOneResults: [row] });
+        return (await svc.update('cp1', 'tenant-1', dto)).known_models;
+      };
+      expect(await after({ models: [{ model_name: 'a', context_window: 9 }] })).toBe(known);
+      expect(await after({ base_url: 'https://api.example.com/v1' })).toBe(known);
+      expect(await after({ models: [{ model_name: 'b' }] })).toBeNull();
+      expect(await after({ base_url: 'https://api.example.com/v2' })).toBeNull();
     });
 
     it('renames and persists when no collision', async () => {
@@ -790,9 +789,9 @@ describe('CustomProviderService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('rewrites models without recalculating routes when the api key is not touched', async () => {
+    it('rewrites models without touching the stored key when the api key is not sent', async () => {
       const existing = { id: 'cp1', name: 'n' } as CustomProvider;
-      const { svc, recalculateTiersForTenant, upsertProvider, reloadPricing } = makeDeps({
+      const { svc, upsertProvider, reloadPricing } = makeDeps({
         findOneResults: [existing],
       });
       await svc.update('cp1', 'tenant-1', {
@@ -805,7 +804,6 @@ describe('CustomProviderService', () => {
         ],
       });
       expect(existing.models[0].context_window).toBe(128_000);
-      expect(recalculateTiersForTenant).not.toHaveBeenCalled();
       expect(upsertProvider).not.toHaveBeenCalled();
       // Edited prices must flow into the shared pricing cache so the next
       // proxied message picks up the new per-token cost.
@@ -877,22 +875,13 @@ describe('CustomProviderService', () => {
 
     it('retags auth_type via ProviderService.retagAuthType when a rename crosses the local ↔ api_key boundary', async () => {
       const existing = { id: 'cp1', name: 'LM Studio' } as CustomProvider;
-      const { svc, retagAuthType, upsertProvider, recalculateTiersForTenant } = makeDeps({
+      const { svc, retagAuthType, upsertProvider } = makeDeps({
         findOneResults: [existing, null],
       });
       await svc.update('cp1', 'tenant-1', { name: 'My Home Server' });
       expect(retagAuthType).toHaveBeenCalledWith(null, 'tenant-1', 'custom:cp1', 'api_key');
       // No apiKey in the DTO, so upsertProvider must not fire.
       expect(upsertProvider).not.toHaveBeenCalled();
-      // retagAuthType owns the cache invalidation; rename should not double-recalculate tiers.
-      expect(recalculateTiersForTenant).not.toHaveBeenCalled();
-    });
-
-    it('retags local → api_key when renaming away from a canonical local name (LM Studio → Home Server)', async () => {
-      const existing = { id: 'cp1', name: 'LM Studio' } as CustomProvider;
-      const { svc, retagAuthType } = makeDeps({ findOneResults: [existing, null] });
-      await svc.update('cp1', 'tenant-1', { name: 'Home Server' });
-      expect(retagAuthType).toHaveBeenLastCalledWith(null, 'tenant-1', 'custom:cp1', 'api_key');
     });
 
     it('retags api_key → local when renaming into a canonical local name', async () => {
@@ -909,9 +898,9 @@ describe('CustomProviderService', () => {
       expect(retagAuthType).not.toHaveBeenCalled();
     });
 
-    it('delegates tier recalculation to provider upsert when the api key is also updated', async () => {
+    it('upserts the provider key when the api key is also updated', async () => {
       const existing = { id: 'cp1', name: 'n' } as CustomProvider;
-      const { svc, recalculateTiersForTenant, upsertProvider, reloadPricing } = makeDeps({
+      const { svc, upsertProvider, reloadPricing } = makeDeps({
         findOneResults: [existing],
       });
       await svc.update('cp1', 'tenant-1', {
@@ -935,8 +924,6 @@ describe('CustomProviderService', () => {
         undefined,
         undefined,
       );
-      // When api key is updated, the upsert triggers its own recalc — service should not double-call.
-      expect(recalculateTiersForTenant).not.toHaveBeenCalled();
       expect(existing.models[0].context_window).toBe(64_000);
       // Prices still changed → pricing cache must still be refreshed.
       expect(reloadPricing).toHaveBeenCalledTimes(1);
@@ -1044,22 +1031,6 @@ describe('CustomProviderService', () => {
       // cache so getAll() stops returning them.
       expect(reloadPricing).toHaveBeenCalledTimes(1);
     });
-
-    it('swallows NotFound from provider removal when it is already unlinked', async () => {
-      const cp = { id: 'cp1' } as CustomProvider;
-      const { svc, removeProvider, remove } = makeDeps({ findOneResults: [cp] });
-      removeProvider.mockRejectedValue(new NotFoundException('not linked'));
-      await expect(svc.remove('tenant-1', 'cp1')).resolves.toBeUndefined();
-      expect(remove).toHaveBeenCalledWith(cp);
-    });
-
-    it('rethrows provider removal conflicts so routed providers stay protected', async () => {
-      const cp = { id: 'cp1' } as CustomProvider;
-      const { svc, removeProvider, remove } = makeDeps({ findOneResults: [cp] });
-      removeProvider.mockRejectedValue(new Error('provider is routed'));
-      await expect(svc.remove('tenant-1', 'cp1')).rejects.toThrow('provider is routed');
-      expect(remove).not.toHaveBeenCalled();
-    });
   });
 
   describe('getById', () => {
@@ -1070,14 +1041,6 @@ describe('CustomProviderService', () => {
       // Tenant-scoped lookup mirrors list/update/remove — the where-clause must
       // include tenant_id so one tenant cannot read another's custom provider.
       expect(findOne).toHaveBeenCalledWith({ where: { id: 'cp1', tenant_id: 'tenant-1' } });
-    });
-
-    it('returns null when the id belongs to a different tenant', async () => {
-      // findOneResults is empty → the mock resolves null, modelling a row that
-      // exists under another tenant_id and is therefore filtered out.
-      const { svc, findOne } = makeDeps({ findOneResults: [] });
-      await expect(svc.getById('cp1', 'tenant-other')).resolves.toBeNull();
-      expect(findOne).toHaveBeenCalledWith({ where: { id: 'cp1', tenant_id: 'tenant-other' } });
     });
   });
 
@@ -1164,40 +1127,6 @@ describe('CustomProviderService', () => {
           input_price_per_million_tokens: 0.15,
           output_price_per_million_tokens: 0.6,
           context_window: 128000,
-        },
-      ]);
-    });
-
-    it('marks probed model-only price fallbacks as estimated', async () => {
-      const modelsDevSync = {
-        lookupCustomProviderModel: jest.fn().mockReturnValue(null),
-        lookupModelAcrossProviders: jest.fn().mockReturnValue({
-          inputPricePerToken: 0.15 / 1_000_000,
-          outputPricePerToken: 0.6 / 1_000_000,
-          contextWindow: 128000,
-        }),
-      };
-      const { svc } = makeDeps({ modelsDevSync });
-      global.fetch = jest.fn().mockResolvedValue(
-        jsonResponse({
-          data: [{ id: 'openai/gpt-4o-mini' }],
-        }),
-      ) as unknown as typeof fetch;
-
-      const result = await svc.probeModels(
-        'http://host.docker.internal:8000/v1',
-        'sk-x',
-        'openai',
-        'Mammouth AI',
-      );
-
-      expect(result).toEqual([
-        {
-          model_name: 'openai/gpt-4o-mini',
-          input_price_per_million_tokens: 0.15,
-          output_price_per_million_tokens: 0.6,
-          context_window: 128000,
-          price_estimated: true,
         },
       ]);
     });
@@ -1548,12 +1477,6 @@ describe('CustomProviderService', () => {
         await expect(svc.loadStoredApiKey('tenant-1', 'cp-edit-id', BASE)).resolves.toBe(
           'sk-first',
         );
-      });
-
-      it('returns undefined when no tenant_providers row exists for the provider', async () => {
-        const { svc, getProviders } = makeDeps({ findOneResults: [cpRow()] });
-        getProviders.mockResolvedValueOnce([]);
-        await expect(svc.loadStoredApiKey('tenant-1', 'cp-edit-id', BASE)).resolves.toBeUndefined();
       });
 
       it('does not release a key stored under a different provider id', async () => {

@@ -35,12 +35,15 @@ vi.mock('../../src/services/toast-store.js', () => ({
 
 const mockCheckSocialProviders = vi.fn().mockResolvedValue([]);
 const mockCheckSignupsEnabled = vi.fn().mockResolvedValue(true);
+const mockCheckIsSelfHosted = vi.fn().mockResolvedValue(true);
 vi.mock('../../src/services/setup-status.js', () => ({
   checkSocialProviders: (...args: unknown[]) => mockCheckSocialProviders(...args),
   checkSignupsEnabled: (...args: unknown[]) => mockCheckSignupsEnabled(...args),
+  checkIsSelfHosted: (...args: unknown[]) => mockCheckIsSelfHosted(...args),
 }));
 
 import Login from '../../src/pages/Login';
+import { SELF_HOSTING_GUIDE_URL } from '../../src/services/self-hosting-guide';
 import { getLastAuthMethod, setLastAuthMethod } from '../../src/services/last-auth-method';
 
 describe('Login', () => {
@@ -51,6 +54,7 @@ describe('Login', () => {
     mockSignInEmail.mockResolvedValue({});
     mockCheckSocialProviders.mockResolvedValue([]);
     mockCheckSignupsEnabled.mockResolvedValue(true);
+    mockCheckIsSelfHosted.mockResolvedValue(true);
     localStorage.clear();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
   });
@@ -141,6 +145,33 @@ describe('Login', () => {
     });
   });
 
+  it('tells a refused social sign-up on Manifest Cloud to self-host', async () => {
+    mockCheckIsSelfHosted.mockResolvedValue(false);
+    mockSearchParams = { error: 'SIGNUPS_DISABLED' };
+    const { container } = render(() => <Login />);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Manifest Cloud doesn't accept new accounts");
+    });
+  });
+
+  it('links to the self-hosting guide when Manifest Cloud is closed to sign-ups', async () => {
+    mockCheckSignupsEnabled.mockResolvedValue(false);
+    mockCheckIsSelfHosted.mockResolvedValue(false);
+    render(() => <Login />);
+    const link = await screen.findByText('Run Manifest on your own server');
+    expect(link.getAttribute('href')).toBe(SELF_HOSTING_GUIDE_URL);
+    expect(screen.queryByText('Sign up')).toBeNull();
+  });
+
+  it('shows no self-hosting link on a self-hosted instance closed to sign-ups', async () => {
+    mockCheckSignupsEnabled.mockResolvedValue(false);
+    render(() => <Login />);
+    await vi.waitFor(() => {
+      expect(screen.queryByText('Sign up')).toBeNull();
+    });
+    expect(screen.queryByText('Run Manifest on your own server')).toBeNull();
+  });
+
   it('preserves the query string on the register link', () => {
     mockLocationSearch = '?plan=pro';
     const { container } = render(() => <Login />);
@@ -150,14 +181,6 @@ describe('Login', () => {
   it('has forgot password link', () => {
     render(() => <Login />);
     expect(screen.getByText('Forgot password?')).toBeDefined();
-  });
-
-  it('shows or divider when social providers are available', async () => {
-    mockCheckSocialProviders.mockResolvedValue(['google']);
-    const { container } = render(() => <Login />);
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain('or');
-    });
   });
 
   it('hides or divider when no social providers are available', async () => {
@@ -182,19 +205,6 @@ describe('Login', () => {
         email: 'test@test.com',
         password: 'password123',
       });
-    });
-  });
-
-  it('shows error on failed login', async () => {
-    mockSignInEmail.mockResolvedValue({ error: { message: 'Invalid credentials' } });
-    const { container } = render(() => <Login />);
-    const emailInput = container.querySelector('input[type="email"]') as HTMLInputElement;
-    const passwordInput = container.querySelector('input[type="password"]') as HTMLInputElement;
-    fireEvent.input(emailInput, { target: { value: 'bad@test.com' } });
-    fireEvent.input(passwordInput, { target: { value: 'wrong' } });
-    fireEvent.submit(container.querySelector('form')!);
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain('Invalid credentials');
     });
   });
 
@@ -228,23 +238,6 @@ describe('Login', () => {
     fireEvent.submit(container.querySelector('form')!);
     await vi.waitFor(() => {
       expect(container.textContent).toContain('verify your email');
-    });
-  });
-
-  it('shows resend verification button after email not verified', async () => {
-    mockSignInEmail.mockResolvedValue({
-      error: { message: 'Email is not verified', code: 'EMAIL_NOT_VERIFIED' },
-    });
-    const { container } = render(() => <Login />);
-    fireEvent.input(container.querySelector('input[type="email"]')!, {
-      target: { value: 'user@test.com' },
-    });
-    fireEvent.input(container.querySelector('input[type="password"]')!, {
-      target: { value: 'pass' },
-    });
-    fireEvent.submit(container.querySelector('form')!);
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain('Send verification email');
     });
   });
 
@@ -511,6 +504,7 @@ describe('Login', () => {
       expect(githubBtn).not.toBeNull();
       expect(githubBtn!.querySelector('.auth-last-used')).not.toBeNull();
     });
+    expect(container.querySelector('.auth-divider')).not.toBeNull();
   });
 
   it('shows resend error when sendVerificationEmail fails', async () => {

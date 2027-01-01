@@ -1,7 +1,9 @@
-import { createSignal, createResource, For, Show, type Component } from 'solid-js';
+import { createSignal, For, Show, type Component } from 'solid-js';
 import { getModelPrices } from '../services/api.js';
+import { createSafeResource } from '../services/safe-resource.js';
 import { resolveProviderId } from '../services/routing-utils.js';
 import { PROVIDERS } from '../services/providers.js';
+import { getProvider } from '../services/provider-utils.js';
 import { providerIcon } from './ProviderIcon.js';
 
 interface ModelPricesData {
@@ -40,7 +42,9 @@ function labelForModel(name: string): string {
 }
 
 const ModelSelectDropdown: Component<ModelSelectDropdownProps> = (props) => {
-  const [data] = createResource(() => getModelPrices() as Promise<ModelPricesData>);
+  const [data, { refetch }] = createSafeResource(
+    () => getModelPrices() as Promise<ModelPricesData>,
+  );
   const [search, setSearch] = createSignal('');
   const [open, setOpen] = createSignal(true);
 
@@ -57,7 +61,7 @@ const ModelSelectDropdown: Component<ModelSelectDropdownProps> = (props) => {
       const provId = resolveProviderId(m.provider);
       if (!provId) continue;
       if (!groupMap.has(provId)) {
-        const provDef = PROVIDERS.find((p) => p.id === provId);
+        const provDef = getProvider(provId);
         groupMap.set(provId, { provId, name: provDef?.name ?? m.provider, models: [] });
       }
       groupMap.get(provId)!.models.push({
@@ -142,6 +146,15 @@ const ModelSelectDropdown: Component<ModelSelectDropdownProps> = (props) => {
 
         <Show when={data.loading}>
           <div class="routing-modal__empty">Loading models...</div>
+        </Show>
+
+        <Show when={data.error}>
+          <div class="routing-modal__empty" role="alert">
+            <p>Could not load the models.</p>
+            <button type="button" class="btn btn--outline btn--sm" onClick={() => void refetch()}>
+              Try again
+            </button>
+          </div>
         </Show>
 
         <Show when={!data.loading && data()}>

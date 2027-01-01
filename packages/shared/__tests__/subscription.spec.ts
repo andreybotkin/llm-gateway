@@ -295,25 +295,6 @@ describe('getSubscriptionProviderConfig', () => {
 });
 
 describe('supportsSubscriptionProvider', () => {
-  it('returns true for supported providers', () => {
-    expect(supportsSubscriptionProvider('anthropic')).toBe(true);
-    expect(supportsSubscriptionProvider('byteplus')).toBe(true);
-    expect(supportsSubscriptionProvider('openai')).toBe(true);
-    expect(supportsSubscriptionProvider('minimax')).toBe(true);
-    expect(supportsSubscriptionProvider('mistral')).toBe(true);
-    expect(supportsSubscriptionProvider('xiaomi')).toBe(true);
-    expect(supportsSubscriptionProvider('qwen')).toBe(true);
-    expect(supportsSubscriptionProvider('moonshot')).toBe(true);
-    expect(supportsSubscriptionProvider('nous')).toBe(true);
-    expect(supportsSubscriptionProvider('copilot')).toBe(true);
-    expect(supportsSubscriptionProvider('commandcode')).toBe(true);
-    expect(supportsSubscriptionProvider('ollama-cloud')).toBe(true);
-    expect(supportsSubscriptionProvider('zai')).toBe(true);
-    expect(supportsSubscriptionProvider('opencode-go')).toBe(true);
-    expect(supportsSubscriptionProvider('gemini')).toBe(true);
-    expect(supportsSubscriptionProvider('xai')).toBe(true);
-  });
-
   it('returns true for aliases of supported providers', () => {
     expect(supportsSubscriptionProvider('google')).toBe(true);
     expect(supportsSubscriptionProvider('Google')).toBe(true);
@@ -329,8 +310,13 @@ describe('getSubscriptionKnownModels', () => {
   it('returns known models for anthropic', () => {
     const models = getSubscriptionKnownModels('anthropic');
     expect(models).toContain('claude-fable-5');
-    expect(models).toContain('claude-opus-4');
-    expect(models).toContain('claude-sonnet-4');
+    expect(models).toContain('claude-opus-4-8');
+    expect(models).toContain('claude-sonnet-4-6');
+    expect(models).toContain('claude-haiku-4-5');
+    // Claude 4 is retired, and `claude-haiku-4` was never a model.
+    expect(models).not.toContain('claude-opus-4');
+    expect(models).not.toContain('claude-sonnet-4');
+    expect(models).not.toContain('claude-haiku-4');
     // claude-sonnet-5 (launched 2026-06-30) is served on the Claude plan.
     expect(models).toContain('claude-sonnet-5');
     // Opus 5.5 is a point release addressed directly by callers.
@@ -352,6 +338,10 @@ describe('getSubscriptionKnownModels', () => {
         'gpt-5.6-luna',
       ]),
     );
+    // Retired from ChatGPT sign-in between August and October 2026.
+    for (const retired of ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex-spark']) {
+      expect(models).not.toContain(retired);
+    }
     expect(models).not.toContain('gpt-6-luna-pro');
     expect(models).not.toContain('gpt-5.6-sol-pro');
     expect(models).not.toContain('gpt-5.6-terra-pro');

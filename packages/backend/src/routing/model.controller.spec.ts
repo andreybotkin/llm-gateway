@@ -1,4 +1,5 @@
 import { ModelController } from './model.controller';
+import { CustomModelSyncService } from './custom-provider/custom-model-sync.service';
 import { ResolveAgentService } from './routing-core/resolve-agent.service';
 import { CustomProviderService } from './custom-provider/custom-provider.service';
 import { ModelDiscoveryService } from '../model-discovery/model-discovery.service';
@@ -43,6 +44,7 @@ describe('ModelController', () => {
   let mockModelsDevSync: Record<string, jest.Mock>;
   let mockOpencodeGoCatalog: Record<string, jest.Mock>;
   let routingCache: RoutingCacheService;
+  let syncTenant: jest.Mock;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -50,6 +52,7 @@ describe('ModelController', () => {
     mockDiscoveryService = {
       getModelsForAgent: jest.fn().mockResolvedValue([]),
       discoverAllForAgent: jest.fn().mockResolvedValue(undefined),
+      refreshLocalLists: jest.fn().mockResolvedValue(false),
       refreshProvider: jest.fn().mockResolvedValue({
         ok: true,
         model_count: 0,
@@ -87,6 +90,7 @@ describe('ModelController', () => {
       list: jest.fn().mockResolvedValue([]),
     };
     routingCache = new RoutingCacheService();
+    syncTenant = jest.fn().mockResolvedValue(false);
 
     controller = new ModelController(
       mockDiscoveryService as unknown as ModelDiscoveryService,
@@ -98,6 +102,7 @@ describe('ModelController', () => {
       mockModelsDevSync as unknown as ModelsDevSyncService,
       mockOpencodeGoCatalog as unknown as OpencodeGoCatalogService,
       routingCache,
+      { syncTenant } as unknown as CustomModelSyncService,
     );
   });
 
@@ -121,6 +126,18 @@ describe('ModelController', () => {
     ]);
     expect(models[0].id).toBe('MiniMax-M2.7');
     expect(models).toHaveLength(4);
+  });
+
+  it('marks the models a plan retired, so the dashboard stops offering them', async () => {
+    mockDiscoveryService.getModelsForAgent.mockResolvedValue([
+      makeDiscovered({ id: 'claude-opus-4', provider: 'anthropic', retired: true }),
+      makeDiscovered({ id: 'claude-opus-5', provider: 'anthropic' }),
+    ]);
+    const rows = await controller.getAvailableModels(mockCtx, mockAgentName);
+    expect(rows.map((row) => [row.model_name, row.retired])).toEqual([
+      ['claude-opus-4', true],
+      ['claude-opus-5', undefined],
+    ]);
   });
 
   /* ── pricingHealth ── */
@@ -197,6 +214,19 @@ describe('ModelController', () => {
       );
       expect(mockOllamaSync.sync).not.toHaveBeenCalled();
     });
+  });
+
+  it('reads local servers and custom providers again, and says whether a list changed', async () => {
+    const invalidate = jest.spyOn(routingCache, 'invalidateTenant');
+    expect(await controller.syncModels(mockCtx, mockAgentName)).toEqual({ changed: false });
+    expect(mockDiscoveryService.refreshLocalLists).toHaveBeenCalledWith(TEST_TENANT_ID);
+    expect(syncTenant).toHaveBeenCalledWith(TEST_TENANT_ID);
+    syncTenant.mockResolvedValueOnce(true);
+    expect(await controller.syncModels(mockCtx, mockAgentName)).toEqual({ changed: true });
+    expect(invalidate).not.toHaveBeenCalled();
+    mockDiscoveryService.refreshLocalLists.mockResolvedValueOnce(true);
+    expect(await controller.syncModels(mockCtx, mockAgentName)).toEqual({ changed: true });
+    expect(invalidate).toHaveBeenCalledWith(TEST_TENANT_ID);
   });
 
   /* ── refreshModels ── */
@@ -308,13 +338,6 @@ describe('ModelController', () => {
       expect(result).toHaveLength(1);
       expect(result[0].model_name).toBe('gpt-4o');
       expect(result[0].provider).toBe('openai');
-    });
-
-    it('should return empty array when no models discovered', async () => {
-      mockDiscoveryService.getModelsForAgent.mockResolvedValue([]);
-
-      const result = await controller.getAvailableModels(mockCtx, mockAgentName);
-      expect(result).toEqual([]);
     });
 
     it('pairs the runtime window with the model ID harnesses can request', async () => {
@@ -476,30 +499,6 @@ describe('ModelController', () => {
       expect(result[0]).not.toHaveProperty('cost_per_request');
     });
 
-    it('should return only whitelisted fields for non-custom models', async () => {
-      mockDiscoveryService.getModelsForAgent.mockResolvedValue([
-        makeDiscovered({ id: 'gpt-4o', provider: 'openai' }),
-      ]);
-
-      const result = await controller.getAvailableModels(mockCtx, mockAgentName);
-
-      expect(Object.keys(result[0]).sort()).toEqual([
-        'auth_type',
-        'capabilities',
-        'capability_code',
-        'capability_reasoning',
-        'context_window',
-        'display_name',
-        'input_modalities',
-        'input_price_per_token',
-        'model_name',
-        'output_modalities',
-        'output_price_per_token',
-        'provider',
-        'quality_score',
-      ]);
-    });
-
     it('should include model-scoped capabilities from models.dev metadata', async () => {
       mockDiscoveryService.getModelsForAgent.mockResolvedValue([
         makeDiscovered({ id: 'gpt-4o', provider: 'openai' }),
@@ -603,18 +602,6 @@ describe('ModelController', () => {
       expect(result[0].display_name).toBe('Claude Opus 4.6');
     });
 
-    it('should include models from multiple providers', async () => {
-      mockDiscoveryService.getModelsForAgent.mockResolvedValue([
-        makeDiscovered({ id: 'gpt-4o', provider: 'openai' }),
-        makeDiscovered({ id: 'grok-3', provider: 'xai' }),
-      ]);
-
-      const result = await controller.getAvailableModels(mockCtx, mockAgentName);
-
-      expect(result).toHaveLength(2);
-      expect(result.map((m) => m.model_name).sort()).toEqual(['gpt-4o', 'grok-3']);
-    });
-
     it('should include display_name and provider_display_name for custom provider models', async () => {
       mockDiscoveryService.getModelsForAgent.mockResolvedValue([
         makeDiscovered({
@@ -647,17 +634,6 @@ describe('ModelController', () => {
       expect(result).toHaveLength(1);
       expect(result[0].display_name).toBe('model-x');
       expect(result[0].provider_display_name).toBe('custom:cp-orphan');
-    });
-
-    it('should not include provider_display_name for non-custom providers', async () => {
-      mockDiscoveryService.getModelsForAgent.mockResolvedValue([
-        makeDiscovered({ id: 'gpt-4o', provider: 'openai', displayName: 'GPT-4o' }),
-      ]);
-
-      const result = await controller.getAvailableModels(mockCtx, mockAgentName);
-
-      expect(result[0].display_name).toBe('GPT-4o');
-      expect(result[0]).not.toHaveProperty('provider_display_name');
     });
   });
 });

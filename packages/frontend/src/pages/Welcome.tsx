@@ -14,7 +14,6 @@ import {
   onCleanup,
   untrack,
   type Component,
-  type JSX,
 } from 'solid-js';
 import ProviderSelectModal from '../components/ProviderSelectModal.jsx';
 import ConnectPlatformBlock from '../components/ConnectPlatformBlock.jsx';
@@ -24,6 +23,7 @@ import RoutingModals from '../components/RoutingModals.js';
 import RoutingDefaultTierSection from './RoutingDefaultTierSection.js';
 import Playground from './Playground.jsx';
 import {
+  isLocalServerConnected,
   isSuccessfulAgentMessage,
   loadOnboardingStart,
   plainRequestError,
@@ -31,8 +31,14 @@ import {
   type OnboardingMessageSummary,
 } from './welcome-helpers.js';
 import { createRoutingActions } from './RoutingActions.js';
-import { providerIcon } from '../components/ProviderIcon.jsx';
-import { PROVIDERS, subscriptionCatalog } from '../services/providers.js';
+import {
+  loadProviderCatalog,
+  offeredProviderDefs,
+  providerCatalog,
+  providerCatalogFailed,
+} from '../services/provider-catalog-store.js';
+import ProviderMark from '../components/ProviderMark.jsx';
+import { createSafeResource } from '../services/safe-resource.js';
 import { authClient } from '../services/auth-client.js';
 import {
   deleteModelParams,
@@ -54,7 +60,6 @@ import {
 } from '../services/api.js';
 import type { RequestParamDefaults } from 'manifest-shared';
 import { getMessages } from '../services/api/messages.js';
-import { customProviderColor } from '../services/formatters.js';
 import { markAgentCreated } from '../services/recent-agents.js';
 import { useRightSidebar } from '../services/right-sidebar.jsx';
 import { hasOnboardingBeenDone, markOnboardingDone } from '../services/onboarding.js';
@@ -84,40 +89,6 @@ const STEP_META: Record<StepId, { label: string }> = {
   playground: { label: 'Test models' },
   route: { label: 'Configure routing' },
   activate: { label: 'Connect a platform & go live' },
-};
-
-/** Replicates ProviderMark from ProviderConnectionsPage (icon or colored initial). */
-const ProviderMark: Component<{ providerId: string; name: string; size?: number }> = (props) => {
-  const s = () => props.size ?? 20;
-  return (
-    <Show
-      when={providerIcon(props.providerId, s())}
-      fallback={
-        <span
-          style={
-            {
-              display: 'inline-flex',
-              'align-items': 'center',
-              'justify-content': 'center',
-              width: `${s()}px`,
-              height: `${s()}px`,
-              'border-radius': '4px',
-              'font-size': s() > 20 ? '12px' : '11px',
-              'font-weight': '600',
-              color: 'white',
-              background: customProviderColor(props.name || props.providerId),
-            } as JSX.CSSProperties
-          }
-        >
-          {(props.name || props.providerId).charAt(0).toUpperCase()}
-        </span>
-      }
-    >
-      <span style={`display:flex;align-items:center;width:${s()}px;height:${s()}px`}>
-        {providerIcon(props.providerId, s())}
-      </span>
-    </Show>
-  );
 };
 
 const Welcome: Component = () => {
@@ -162,7 +133,7 @@ const Welcome: Component = () => {
 
   // The Playground agent gives provider connections an agent context before
   // the user's own key exists (providers are tenant-global anyway).
-  const [agent] = createResource(() => getPlaygroundAgent());
+  const [agent, { refetch: refetchAgent }] = createSafeResource(() => getPlaygroundAgent());
   const contextAgent = () => agent()?.name;
 
   // Providers connect against the user's key once it exists; the reserved
@@ -171,10 +142,10 @@ const Welcome: Component = () => {
   const [harnessName, setHarnessName] = createSignal('');
   const [harnessSlug, setHarnessSlug] = createSignal('');
   const providerAgent = () => harnessSlug() || contextAgent();
-  const [providers, { refetch: refetchProviders }] = createResource(providerAgent, (name) =>
+  const [providers, { refetch: refetchProviders }] = createSafeResource(providerAgent, (name) =>
     getProviders(name),
   );
-  const [customProviders, { refetch: refetchCustom }] = createResource(providerAgent, (name) =>
+  const [customProviders, { refetch: refetchCustom }] = createSafeResource(providerAgent, (name) =>
     getCustomProviders(name),
   );
   // A new account gets its "default" key here (C10), so the first screen only
@@ -194,6 +165,11 @@ const Welcome: Component = () => {
       },
     }),
   );
+  const providersError = () => agent.error ?? providers.error ?? customProviders.error;
+  const retryProviders = async () => {
+    if (agent.error) await refetchAgent();
+    await Promise.all([refetchProviders(), refetchCustom()]);
+  };
   const handleProvidersUpdate = async () => {
     await Promise.all([refetchProviders(), refetchCustom()]);
     const slug = harnessSlug();
@@ -208,10 +184,9 @@ const Welcome: Component = () => {
   const connectedCount = createMemo(() => {
     const ids = new Set<string>();
     for (const p of providers() ?? []) {
-      const active = p.auth_type === 'subscription' ? p.is_active : p.is_active && p.has_api_key;
-      if (active) ids.add(p.provider);
+      const needsKey = p.auth_type === 'api_key' && !p.provider.startsWith('custom:');
+      if (p.is_active && (p.has_api_key || !needsKey)) ids.add(p.provider);
     }
-    for (const c of customProviders() ?? []) ids.add(`custom:${c.id}`);
     return ids.size;
   });
 
@@ -252,11 +227,14 @@ const Welcome: Component = () => {
     'copilot',
   ];
 
+  // Manifest's catalog decides which providers are offered (provider-catalog-store).
+  void loadProviderCatalog();
+  const providerListLoading = () => !providerCatalog() && !providerCatalogFailed();
   const allTabProviders = () => {
     if (tab() === 'subscription')
-      return subscriptionCatalog(PROVIDERS, (id) => isConnected(id, 'subscription'));
-    if (tab() === 'local') return PROVIDERS.filter((p) => p.localOnly);
-    return PROVIDERS.filter((p) => !p.subscriptionOnly && !p.localOnly);
+      return offeredProviderDefs('subscriptions', (id) => isConnected(id, 'subscription'));
+    if (tab() === 'local') return offeredProviderDefs('local', (id) => isConnected(id, 'local'));
+    return offeredProviderDefs('byok', (id) => isConnected(id, 'api_key'));
   };
 
   // Popular providers first, then the rest in catalog order.
@@ -266,34 +244,34 @@ const Welcome: Component = () => {
     return [...popular, ...all.filter((p) => !POPULAR.includes(p.id))];
   };
 
-  const isConnected = (id: string, authType: 'subscription' | 'api_key' | 'local') => {
-    const resolvedType = authType === 'local' ? 'api_key' : authType;
-    return (providers() ?? []).some(
+  const isConnected = (id: string, authType: 'subscription' | 'api_key' | 'local') =>
+    (authType === 'local' &&
+      isLocalServerConnected(id, customProviders() ?? [], providers() ?? [])) ||
+    (providers() ?? []).some(
       (p) =>
         p.provider === id &&
-        p.auth_type === resolvedType &&
+        p.auth_type === authType &&
         p.is_active &&
-        (resolvedType === 'subscription' || p.has_api_key),
+        (authType !== 'api_key' || p.has_api_key),
     );
-  };
 
   // ── Step: key ────────────────────────────────────────────────────
   const [harnessKey, setHarnessKey] = createSignal<string | null>(null);
   const [platform, setPlatform] = createSignal<string | null>(null);
 
   // ── Step: routing — the app's real default-routing card ──────────────
-  const [models, { refetch: refetchModels }] = createResource(harnessSlug, (slug) =>
+  const [models, { refetch: refetchModels }] = createSafeResource(harnessSlug, (slug) =>
     slug ? getAvailableModels(slug) : Promise.resolve([]),
   );
-  const [tiers, { refetch: refetchTiers, mutate: mutateTiers }] = createResource(
+  const [tiers, { refetch: refetchTiers, mutate: mutateTiers }] = createSafeResource(
     harnessSlug,
     (slug) => (slug ? getTierAssignments(slug) : Promise.resolve([])),
   );
-  const [harnessProviders, { refetch: refetchHarnessProviders }] = createResource(
+  const [harnessProviders, { refetch: refetchHarnessProviders }] = createSafeResource(
     harnessSlug,
     (slug) => (slug ? getProviders(slug) : Promise.resolve([])),
   );
-  const [harnessCustomProviders, { refetch: refetchHarnessCustom }] = createResource(
+  const [harnessCustomProviders, { refetch: refetchHarnessCustom }] = createSafeResource(
     harnessSlug,
     (slug) => (slug ? getCustomProviders(slug) : Promise.resolve([])),
   );
@@ -306,6 +284,9 @@ const Welcome: Component = () => {
       refetchHarnessCustom(),
     ]);
   };
+
+  const routingError = () =>
+    tiers.error ?? models.error ?? harnessProviders.error ?? harnessCustomProviders.error;
 
   // Per-route request params — same wiring as Routing.tsx so the card's
   // params affordance works here too.
@@ -753,7 +734,7 @@ const Welcome: Component = () => {
         <div class="welcome__sidebar-top">
           <img
             src="/logotype-white.svg"
-            alt="Manifest LLM Gateway"
+            alt="Manifest"
             class="welcome__logo-mark welcome__logo-light"
           />
           <img src="/logotype-dark.svg" alt="" class="welcome__logo-mark welcome__logo-dark" />
@@ -942,7 +923,7 @@ const Welcome: Component = () => {
               </div>
 
               <Show
-                when={!providers.loading && providerAgent()}
+                when={!providers.loading && providerAgent() && !providerListLoading()}
                 fallback={
                   <div class="welcome__pending">
                     <span class="welcome__spinner" />
@@ -983,10 +964,18 @@ const Welcome: Component = () => {
                   </For>
                 </div>
               </Show>
-              <Show when={agent.error || providers.error}>
-                <p class="welcome__error" role="alert">
-                  We could not load your providers. Refresh the page and try again.
-                </p>
+              <Show when={providerCatalogFailed()}>
+                <ErrorState
+                  title="We could not load the list of supported providers"
+                  onRetry={() => void loadProviderCatalog(true)}
+                />
+              </Show>
+              <Show when={providersError()}>
+                <ErrorState
+                  title="We could not load your providers"
+                  error={providersError()}
+                  onRetry={() => void retryProviders()}
+                />
               </Show>
 
               <div class="welcome__actions welcome__actions--split welcome__actions--sticky">
@@ -1054,13 +1043,22 @@ const Welcome: Component = () => {
                 <h1 class="welcome__panel-title">Configure default routing</h1>
               </div>
 
+              <Show when={routingError()}>
+                <ErrorState
+                  title="We could not load your routing"
+                  error={routingError()}
+                  onRetry={() => void refetchRouting()}
+                />
+              </Show>
               <Show
-                when={!tiers.loading}
+                when={!tiers.loading && !routingError()}
                 fallback={
-                  <div class="welcome__pending">
-                    <span class="welcome__spinner" />
-                    <span>Loading routing…</span>
-                  </div>
+                  <Show when={!routingError()}>
+                    <div class="welcome__pending">
+                      <span class="welcome__spinner" />
+                      <span>Loading routing…</span>
+                    </div>
+                  </Show>
                 }
               >
                 <RoutingDefaultTierSection
@@ -1090,7 +1088,6 @@ const Welcome: Component = () => {
                   responseMode={() => actions.getTier('default')?.response_mode ?? 'buffered'}
                   changingResponseMode={() => false}
                   onResponseModeChange={() => {}}
-                  embedded
                   getModelParams={getModelParamsFor}
                   setModelParams={setModelParamsFor}
                 />
@@ -1459,7 +1456,7 @@ const Welcome: Component = () => {
           customProviders={customProviders() ?? []}
           providerDeepLink={{
             providerId: connectTarget()!,
-            authType: tab() === 'local' ? 'api_key' : tab(),
+            authType: tab(),
           }}
           onClose={() => {
             setConnectTarget(null);
@@ -1484,7 +1481,6 @@ const Welcome: Component = () => {
           showProviderModal={() => false}
           onProviderModalClose={() => {}}
           instructionModal={instructionModal}
-          instructionProvider={() => null}
           onInstructionClose={() => {
             setInstructionModal(null);
           }}

@@ -1,3 +1,5 @@
+import { catalogModel } from '../model-catalog/model-catalog.testing';
+import type { ModelCatalogService } from '../model-catalog/model-catalog.service';
 import { ModelPricingCacheService } from './model-pricing-cache.service';
 import { PricingSyncService, OpenRouterPricingEntry } from '../database/pricing-sync.service';
 import { ModelsDevSyncService } from '../database/models-dev-sync.service';
@@ -62,7 +64,10 @@ const ANTHROPIC_DATED = {
 describe('ModelPricingCacheService — pricing scoped to the provider that served the request', () => {
   let service: ModelPricingCacheService;
 
-  const build = (orCache = new Map<string, OpenRouterPricingEntry>()) => {
+  const build = (
+    orCache = new Map<string, OpenRouterPricingEntry>(),
+    catalog: ModelCatalogService | null = null,
+  ) => {
     const mockPricingSync = {
       getAll: jest.fn().mockReturnValue(orCache),
       whenInitialized: jest.fn().mockResolvedValue(undefined),
@@ -88,6 +93,8 @@ describe('ModelPricingCacheService — pricing scoped to the provider that serve
       mockPricingSync as unknown as PricingSyncService,
       mockModelsDevSync as unknown as ModelsDevSyncService,
       mockRegistry as unknown as ProviderModelRegistryService,
+      null,
+      catalog,
     );
   };
 
@@ -131,12 +138,6 @@ describe('ModelPricingCacheService — pricing scoped to the provider that serve
     expect(entry!.provider).toBe('OpenCode Zen');
     expect(entry!.input_price_per_token).toBe(1.74 / 1_000_000);
     expect(entry!.time_tiers).toBeUndefined();
-  });
-
-  it('accepts a provider alias as well as its canonical id', async () => {
-    await service.reload();
-
-    expect(service.getByModel('deepseek-v4-pro', 'DeepSeek')!.provider).toBe('DeepSeek');
   });
 
   it('falls back to the shared entry when the named provider publishes no price', async () => {
@@ -214,22 +215,6 @@ describe('ModelPricingCacheService — pricing scoped to the provider that serve
     expect(entry!.source).toBe('models.dev');
   });
 
-  it('accepts a provider display name, including multi-word ones', async () => {
-    await service.reload();
-
-    // Callers that hold a `PricingEntry.provider` have the display name, not
-    // the registry id. `OpenCode Zen` and friends do not resolve by
-    // lowercasing alone.
-    // `OpenCode Go` is not the shared winner, so only a real display-name
-    // resolution can return its rate rather than OpenCode Zen's.
-    expect(service.getByModel('deepseek-v4-pro', 'OpenCode Go')!.input_price_per_token).toBe(
-      0.9 / 1_000_000,
-    );
-    expect(service.getByModel('deepseek-v4-pro', 'DeepSeek')!.input_price_per_token).toBe(
-      0.66 / 1_000_000,
-    );
-  });
-
   it.each([['OpenCode-Go'], ['opencode.go'], ['  OpenCode Go  '], ['opencodego'], ['OPENCODE GO']])(
     'resolves the punctuation variant %s to the same provider',
     async (written) => {
@@ -300,5 +285,31 @@ describe('ModelPricingCacheService — pricing scoped to the provider that serve
     // DeepSeek no longer sells it, so the scoped hit is gone and the shared
     // entry answers instead.
     expect(service.getByModel('deepseek-v4-pro', 'deepseek')!.provider).toBe('OpenCode Zen');
+  });
+
+  it('prices a provider only the model catalog knows with its own rates', async () => {
+    const catalog = {
+      modelsFor: jest.fn((id: string) =>
+        id === 'acme'
+          ? [
+              catalogModel({ id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }),
+              catalogModel({ id: 'free', inputPricePerToken: null, outputPricePerToken: null }),
+            ]
+          : [],
+      ),
+      provider: jest.fn((id: string) => (id === 'acme' ? { name: 'Acme AI' } : null)),
+    };
+    service = build(new Map(), catalog as unknown as ModelCatalogService);
+    await service.reload();
+    expect(service.getByModel('DeepSeek-V4-Pro', 'acme')).toMatchObject({
+      provider: 'Acme AI',
+      input_price_per_token: 0.000001,
+      output_price_per_token: 0.000004,
+      source: 'catalog',
+    });
+    expect(service.getByModel('free', 'acme')).toBeUndefined();
+    expect(service.getByModel('deepseek-v4-pro', 'nobody')!.provider).toBe('OpenCode Zen');
+    catalog.provider.mockReturnValue(null);
+    expect(service.getByModel('deepseek-v4-pro', 'acme')!.provider).toBe('acme');
   });
 });

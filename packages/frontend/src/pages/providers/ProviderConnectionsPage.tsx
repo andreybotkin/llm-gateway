@@ -7,6 +7,7 @@ import {
   createResource,
   createSignal,
   For,
+  onMount,
   Show,
   type Component,
 } from 'solid-js';
@@ -27,18 +28,21 @@ import { toggleScrollFade } from '../../services/scroll-fade.js';
 import { renameProviderKey } from '../../services/api/routing.js';
 import type { AuthType, CustomProviderData, RoutingProvider } from '../../services/api.js';
 import type { CustomProviderPrefill, ProviderDeepLink } from '../../services/routing-params.js';
-import { PROVIDERS, subscriptionCatalog, type ProviderDef } from '../../services/providers.js';
-import { providerDisplayName } from '../../services/provider-utils.js';
+import { PROVIDERS, type ProviderDef } from '../../services/providers.js';
 import {
-  customProviderColor,
-  formatCost,
-  formatNumber,
-  formatTimeAgo,
-} from '../../services/formatters.js';
+  loadProviderCatalog,
+  offeredProviderDefs,
+  providerCatalog,
+  providerCatalogFailed,
+} from '../../services/provider-catalog-store.js';
+import { getProvider, providerDisplayName } from '../../services/provider-utils.js';
+import { formatCost, formatNumber, formatTimeAgo } from '../../services/formatters.js';
 import InfoTooltip from '../../components/InfoTooltip.jsx';
-import { providerIcon } from '../../components/ProviderIcon.jsx';
 import { toast } from '../../services/toast-store.js';
+import CatalogUpdateButton from '../../components/CatalogUpdateButton.js';
 import ProviderConnectionsSkeleton from '../../components/ProviderConnectionsSkeleton.jsx';
+import ProviderMark from '../../components/ProviderMark.jsx';
+import SupportedProvidersSkeleton from '../../components/SupportedProvidersSkeleton.jsx';
 import ProviderSelectModal from '../../components/ProviderSelectModal.jsx';
 import CustomProviderForm from '../../components/CustomProviderForm.jsx';
 import {
@@ -47,6 +51,7 @@ import {
   trackActiveConnections,
 } from '../../services/connection-access.js';
 import Sparkline from '../../components/Sparkline.jsx';
+import { DotIcon } from '../../components/icons.jsx';
 import {
   attemptSuccessRate,
   totalAttemptsTooltip,
@@ -80,7 +85,6 @@ const PAGE_COPY: Record<
     /** Cost metric (stat card + per-row column) — BYOK only. Subscriptions and
      *  local providers have no real cost figure to show. */
     metricLabel?: string;
-    metricTooltip?: string;
     rowMetricHeading?: string;
     activeSingular: string;
     activePlural: string;
@@ -107,7 +111,6 @@ const PAGE_COPY: Record<
     supportedHeading: 'Supported usage-based providers',
     authType: 'api_key',
     metricLabel: 'Total API cost (30d)',
-    metricTooltip: 'Sum of all API key usage costs across your connected providers.',
     rowMetricHeading: 'Cost (30d)',
     activeSingular: 'key',
     activePlural: 'keys',
@@ -127,17 +130,14 @@ const PAGE_COPY: Record<
 
 const CONNECTIONS_COLLAPSE_THRESHOLD = 6;
 
+/** The catalog decides which providers each page offers (see provider-catalog-store). */
 const providerListForKind = (
   kind: ProviderPageKind,
   hasConnection: (providerId: string) => boolean,
-): ProviderDef[] => {
-  if (kind === 'subscriptions') return subscriptionCatalog(PROVIDERS, hasConnection);
-  if (kind === 'local') return PROVIDERS.filter((provider) => provider.localOnly);
-  return PROVIDERS.filter((provider) => !provider.subscriptionOnly && !provider.localOnly);
-};
+): ProviderDef[] => offeredProviderDefs(kind, hasConnection);
 
 const standardProviderName = (providerId: string): string | null =>
-  PROVIDERS.find((provider) => provider.id === providerId)?.name ?? null;
+  getProvider(providerId)?.name ?? null;
 
 /** Shimmer placeholder shown in usage cells while the usage fetch is in flight. */
 const UsageShimmer: Component<{ width?: number }> = (props) => (
@@ -169,37 +169,6 @@ const StatusBadge: Component<{ active: boolean }> = (props) => (
     </span>
   </Show>
 );
-
-const ProviderMark: Component<{ providerId: string; name: string; size?: number }> = (props) => {
-  const size = () => props.size ?? 20;
-  return (
-    <Show
-      when={providerIcon(props.providerId, size())}
-      fallback={
-        <span
-          style={{
-            display: 'inline-flex',
-            'align-items': 'center',
-            'justify-content': 'center',
-            width: `${size()}px`,
-            height: `${size()}px`,
-            'border-radius': '4px',
-            'font-size': size() > 20 ? '12px' : '11px',
-            'font-weight': '600',
-            color: 'white',
-            background: customProviderColor(props.name || props.providerId),
-          }}
-        >
-          {(props.name || props.providerId).charAt(0).toUpperCase()}
-        </span>
-      }
-    >
-      <span style={`display: flex; align-items: center; width: ${size()}px; height: ${size()}px;`}>
-        {providerIcon(props.providerId, size())}
-      </span>
-    </Show>
-  );
-};
 
 const ListIcon: Component = () => (
   <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -553,6 +522,8 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
     setShowCustomModal(true);
   };
 
+  onMount(() => void loadProviderCatalog());
+
   const handleCustomModalClose = () => {
     setShowCustomModal(false);
     void refetchGlobalProviders();
@@ -587,25 +558,31 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
           <h1 class="page-header__title">{copy().heading}</h1>
           <p class="page-header__subtitle">{copy().subtitle}</p>
         </div>
-        <Show when={copy().customAddLabel}>
-          <button
-            class="btn btn--outline btn--sm"
-            onClick={() => openCustomProvider()}
-            style="display: inline-flex; align-items: center; gap: 6px;"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="14"
-              height="14"
-              fill="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
+        <div class="page-header__actions">
+          {/* The catalog holds no local models: those are whatever the user installed. */}
+          <Show when={props.kind !== 'local'}>
+            <CatalogUpdateButton onUpdated={() => void handleModalUpdate()} />
+          </Show>
+          <Show when={copy().customAddLabel}>
+            <button
+              class="btn btn--outline btn--sm"
+              onClick={() => openCustomProvider()}
+              style="display: inline-flex; align-items: center; gap: 6px;"
             >
-              <path d="M7 11h10c.37 0 .72-.21.89-.54s.14-.73-.08-1.04l-5-7c-.38-.53-1.25-.53-1.63 0l-5 7A.997.997 0 0 0 6.99 11Zm5-6.28L15.06 9H8.95l3.06-4.28ZM17.5 13c-2.48 0-4.5 2.02-4.5 4.5s2.02 4.5 4.5 4.5 4.5-2.02 4.5-4.5-2.02-4.5-4.5-4.5m0 7a2.5 2.5 0 0 1 0-5 2.5 2.5 0 0 1 0 5M3 22h7c.55 0 1-.45 1-1v-7c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v7c0 .55.45 1 1 1m1-7h5v5H4z" />
-            </svg>
-            {copy().customAddLabel}
-          </button>
-        </Show>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                fill="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path d="M7 11h10c.37 0 .72-.21.89-.54s.14-.73-.08-1.04l-5-7c-.38-.53-1.25-.53-1.63 0l-5 7A.997.997 0 0 0 6.99 11Zm5-6.28L15.06 9H8.95l3.06-4.28ZM17.5 13c-2.48 0-4.5 2.02-4.5 4.5s2.02 4.5 4.5 4.5 4.5-2.02 4.5-4.5-2.02-4.5-4.5-4.5m0 7a2.5 2.5 0 0 1 0-5 2.5 2.5 0 0 1 0 5M3 22h7c.55 0 1-.45 1-1v-7c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v7c0 .55.45 1 1 1m1-7h5v5H4z" />
+              </svg>
+              {copy().customAddLabel}
+            </button>
+          </Show>
+        </div>
       </div>
 
       <Show when={configLoading()}>
@@ -979,7 +956,20 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
         </div>
       </div>
 
-      <Show when={viewMode() === 'list'}>
+      <Show when={providerCatalogFailed()}>
+        <div class="panel" role="alert" style="padding: 16px; margin-bottom: 16px;">
+          Couldn't load the list of supported providers.{' '}
+          <button class="btn btn--outline btn--sm" onClick={() => void loadProviderCatalog(true)}>
+            Try again
+          </button>
+        </div>
+      </Show>
+
+      <Show when={!providerCatalog() && !providerCatalogFailed()}>
+        <SupportedProvidersSkeleton />
+      </Show>
+
+      <Show when={providerCatalog() && viewMode() === 'list'}>
         <div class="panel" style="padding: 0; overflow-x: auto;">
           <table class="data-table" style="width: 100%;">
             <thead>
@@ -1006,15 +996,7 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                         <span style="display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px;">
                           <Show when={activeCount() > 0}>
                             <span style="color: hsl(var(--success)); font-size: var(--font-size-xs); font-weight: 500; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;">
-                              <svg
-                                width="8"
-                                height="8"
-                                fill="currentColor"
-                                viewBox="0 0 24 24"
-                                aria-hidden="true"
-                              >
-                                <path d="M12 5a7 7 0 1 0 0 14 7 7 0 1 0 0-14" />
-                              </svg>
+                              <DotIcon size={8} />
                               {activeLabel(activeCount())}
                             </span>
                           </Show>
@@ -1037,7 +1019,7 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
         </div>
       </Show>
 
-      <Show when={viewMode() === 'grid'}>
+      <Show when={providerCatalog() && viewMode() === 'grid'}>
         <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px;">
           <For each={catalogProviders()}>
             {(provider) => {
@@ -1058,15 +1040,7 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
                     <Show when={activeCount() > 0} fallback={<span />}>
                       <span style="color: hsl(var(--success)); font-size: var(--font-size-xs); font-weight: 500; display: inline-flex; align-items: center; gap: 4px;">
-                        <svg
-                          width="8"
-                          height="8"
-                          fill="currentColor"
-                          viewBox="0 0 24 24"
-                          aria-hidden="true"
-                        >
-                          <path d="M12 5a7 7 0 1 0 0 14 7 7 0 1 0 0-14" />
-                        </svg>
+                        <DotIcon size={8} />
                         {activeLabel(activeCount())}
                       </span>
                     </Show>
@@ -1093,7 +1067,6 @@ const ProviderConnectionsPage: Component<ProviderConnectionsPageProps> = (props)
           customProviders={customProviders() ?? []}
           customProviderPrefill={customProviderPrefill()}
           providerDeepLink={deepLink()}
-          initialTab={copy().authType}
           onUpdate={handleModalUpdate}
           onClose={handleModalClose}
         />

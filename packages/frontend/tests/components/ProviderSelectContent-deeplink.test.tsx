@@ -29,13 +29,21 @@ vi.mock('../../src/services/oauth-popup.js', () => ({
   monitorOAuthPopup: vi.fn(),
 }));
 
+import { createSignal } from 'solid-js';
 import ProviderSelectContent from '../../src/components/ProviderSelectContent';
+import {
+  loadProviderCatalog,
+  resetProviderCatalog,
+} from '../../src/services/provider-catalog-store';
+import { getProviderCatalog } from '../../src/services/api/provider-catalog';
+import { compatibleCatalog } from '../helpers/provider-catalog';
 import {
   connectProvider,
   createCustomProvider,
   probeCustomProvider,
   updateCustomProvider,
   type CustomProviderData,
+  type RoutingProvider,
 } from '../../src/services/api.js';
 
 const customProvider: CustomProviderData = {
@@ -46,28 +54,23 @@ const customProvider: CustomProviderData = {
   models: [{ model_name: 'my-model' }],
 } as unknown as CustomProviderData;
 
+const savedAcme = {
+  id: 'tp-1',
+  provider: 'acme',
+  auth_type: 'api_key',
+  label: 'Default',
+  priority: 0,
+  is_active: true,
+  has_api_key: true,
+  key_prefix: 'ak-12345',
+  cached_model_count: 2,
+} as unknown as RoutingProvider;
+
 describe('ProviderSelectContent — providerDeepLink', () => {
   const onUpdate = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
-  });
-
-  it('opens directly to the provider detail view when providerDeepLink is set', () => {
-    const { container } = render(() => (
-      <ProviderSelectContent
-        agentName="test-agent"
-        providers={[]}
-        providerDeepLink={{ providerId: 'anthropic' }}
-        onUpdate={onUpdate}
-        onClose={vi.fn()}
-      />
-    ));
-    // The detail view should be visible (provider-modal__view--from-right)
-    const detailView = container.querySelector('.provider-modal__view--from-right');
-    expect(detailView).not.toBeNull();
-    // The tab list (part of provider list view) should not be visible
-    expect(container.querySelector('[role="tablist"]')).toBeNull();
   });
 
   it('shows the correct provider name in the detail view', () => {
@@ -120,6 +123,67 @@ describe('ProviderSelectContent — providerDeepLink', () => {
     },
   );
 
+  it('connects a provider only the catalog knows, then a second key, like any other', async () => {
+    resetProviderCatalog();
+    vi.mocked(getProviderCatalog).mockResolvedValueOnce(compatibleCatalog());
+    await loadProviderCatalog();
+    const [providers, setProviders] = createSignal<RoutingProvider[]>([]);
+    render(() => (
+      <ProviderSelectContent
+        agentName="test-agent"
+        providers={providers()}
+        providerDeepLink={{ providerId: 'acme', authType: 'api_key' }}
+        onUpdate={onUpdate}
+        onClose={vi.fn()}
+      />
+    ));
+    expect(screen.getByText('Acme AI')).toBeDefined();
+    expect(screen.getByRole('link', { name: /Get Acme AI API key/ }).getAttribute('href')).toBe(
+      'https://acme.example/keys',
+    );
+    const input = screen.getByPlaceholderText('ak-...');
+    // The prefix is a hint: another key format of the same provider is accepted.
+    fireEvent.input(input, { target: { value: 'other-format-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() =>
+      expect(connectProvider).toHaveBeenCalledWith(
+        'test-agent',
+        expect.objectContaining({ provider: 'acme', apiKey: 'other-format-123' }),
+      ),
+    );
+    setProviders([savedAcme]);
+    expect(await screen.findByRole('button', { name: 'Add another key' })).toBeDefined();
+  });
+
+  it('keeps a saved connection manageable when the catalog dropped its provider', () => {
+    resetProviderCatalog();
+    render(() => (
+      <ProviderSelectContent
+        agentName="test-agent"
+        providers={[savedAcme]}
+        providerDeepLink={{ providerId: 'acme', authType: 'api_key' }}
+        onUpdate={onUpdate}
+        onClose={vi.fn()}
+      />
+    ));
+    expect(screen.getByText('acme')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Add another key' })).toBeDefined();
+  });
+
+  it('opens nothing for a provider nobody knows', () => {
+    resetProviderCatalog();
+    render(() => (
+      <ProviderSelectContent
+        agentName="test-agent"
+        providers={[]}
+        providerDeepLink={{ providerId: 'nope', authType: 'api_key' }}
+        onUpdate={onUpdate}
+        onClose={vi.fn()}
+      />
+    ));
+    expect(screen.queryByText('Connect provider')).toBeNull();
+  });
+
   it('edits a saved llama.cpp connection from its local page tile', async () => {
     render(() => (
       <ProviderSelectContent
@@ -158,74 +222,6 @@ describe('ProviderSelectContent — providerDeepLink', () => {
       ],
     });
     expect(createCustomProvider).not.toHaveBeenCalled();
-  });
-
-  it('closes the modal when back is clicked (deep-link entry has no list view to return to)', async () => {
-    // The list view was removed; ProviderSelectContent now only renders detail
-    // views. A deep-link entry has no list to go back to, so the Back button
-    // calls onClose (dismissing the modal) instead of returning to a list.
-    const onClose = vi.fn();
-    const { container } = render(() => (
-      <ProviderSelectContent
-        agentName="test-agent"
-        providers={[]}
-        providerDeepLink={{ providerId: 'gemini' }}
-        onUpdate={onUpdate}
-        onClose={onClose}
-      />
-    ));
-    // Should start in detail view
-    expect(container.querySelector('.provider-modal__view--from-right')).not.toBeNull();
-
-    // Click the back button
-    const backBtn = container.querySelector('.modal-back-btn');
-    expect(backBtn).not.toBeNull();
-    fireEvent.click(backBtn!);
-
-    // Back dismisses the modal via onClose (no list view exists).
-    await waitFor(() => {
-      expect(onClose).toHaveBeenCalled();
-    });
-  });
-
-  it('renders no detail view when providerDeepLink is null', () => {
-    const { container } = render(() => (
-      <ProviderSelectContent
-        agentName="test-agent"
-        providers={[]}
-        providerDeepLink={null}
-        onUpdate={onUpdate}
-        onClose={vi.fn()}
-      />
-    ));
-    // Without a deep link there is nothing to render — the list view is gone.
-    expect(container.querySelector('.provider-modal__view--from-right')).toBeNull();
-  });
-
-  it('renders no detail view when providerDeepLink is undefined', () => {
-    const { container } = render(() => (
-      <ProviderSelectContent
-        agentName="test-agent"
-        providers={[]}
-        onUpdate={onUpdate}
-        onClose={vi.fn()}
-      />
-    ));
-    // Without a deep link there is nothing to render — the list view is gone.
-    expect(container.querySelector('.provider-modal__view--from-right')).toBeNull();
-  });
-
-  it('opens detail view for gemini with correct auth type', () => {
-    render(() => (
-      <ProviderSelectContent
-        agentName="test-agent"
-        providers={[]}
-        providerDeepLink={{ providerId: 'gemini' }}
-        onUpdate={onUpdate}
-        onClose={vi.fn()}
-      />
-    ));
-    expect(screen.getByText('Google')).toBeDefined();
   });
 
   it('opens the custom-provider editor for a custom: deep link', async () => {

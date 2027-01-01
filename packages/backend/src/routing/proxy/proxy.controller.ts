@@ -32,6 +32,7 @@ import { ThoughtSignatureCache } from './thought-signature-cache';
 import { ThinkingBlockCache } from './thinking-block-cache';
 import { ReasoningContentCache } from './reasoning-content-cache';
 import { ModelDiscoveryService } from '../../model-discovery/model-discovery.service';
+import { offeredModels } from '../../model-discovery/model-fetcher';
 import { ModelsDevSyncService } from '../../database/models-dev-sync.service';
 import { ProviderParamSpecService } from '../routing-core/provider-param-spec.service';
 import { resolveModelCapabilityMetadata } from '../../model-discovery/model-capabilities';
@@ -75,7 +76,7 @@ import { openAiModelCapabilities, type OpenAiModelCapabilities } from './openai-
 import { contextLengthFloor, memoizedContextWindow } from './model-context-length';
 import { AutoRouteCandidatesService } from './auto-route-candidates.service';
 import { PlanService } from '../../billing/plan.service';
-import { StreamFailure } from './stream-writer';
+import { StreamFailure } from './stream-protocol';
 import { AgentRecordingConfigService } from '../../common/services/agent-recording-config.service';
 import { AttemptRecordingService } from './attempt-recording.service';
 import {
@@ -83,8 +84,6 @@ import {
   recordingResponseFromText,
 } from './attempt-recording-capture';
 
-const MAX_SEEN_TENANTS = 10_000;
-const SEEN_TENANT_TTL_MS = 24 * 60 * 60 * 1000;
 const MODEL_CREATED_UNKNOWN = 0;
 
 interface OpenAiModelObject {
@@ -137,7 +136,6 @@ function openAiModelCost(
 @SkipThrottle()
 export class ProxyController {
   private readonly logger = new Logger(ProxyController.name);
-  private readonly seenTenants = new Map<string, number>();
 
   constructor(
     private readonly proxyService: ProxyService,
@@ -176,7 +174,7 @@ export class ProxyController {
       this.modelDiscovery.getModelsForAgent(tenantId, agentId),
       this.autoRouteCandidates.liveRoutes(agentId),
     ]);
-    const models = currentMinimaxModelChoices(discovered);
+    const models = currentMinimaxModelChoices(offeredModels(discovered));
     const contextWindowOf = memoizedContextWindow(this.modelsDevSync);
     // `auto` resolves to a different concrete model per request, so the only
     // true window is the floor: the smallest known one among its routes.
@@ -542,8 +540,6 @@ export class ProxyController {
         await this.proxyService.proxyRequest({
           agentId: req.ingestionContext.agentId,
           tenantId,
-          // Attribution only — the recorder writes it to agent_messages.user_id.
-          userId: req.ingestionContext.userId,
           body,
           routingBody,
           sessionKey,
@@ -559,8 +555,6 @@ export class ProxyController {
           startProviderAttempt,
         });
       currentMeta = meta;
-
-      this.trackFirstProxyRequest(tenantId);
 
       const metaHeaders = buildMetaHeaders(meta);
       const providerResponse = forward.response;
@@ -975,7 +969,7 @@ export class ProxyController {
     const isStream = (req.body as Record<string, unknown>)?.stream === true;
     if (isChatRenderingClient(req)) {
       const clientMessage = status >= 500 ? formatManifestError('M500') : message;
-      sendFriendlyResponse(res, clientMessage, isStream);
+      sendFriendlyResponse(res, clientMessage, isStream, apiMode);
       return;
     }
 
@@ -1136,26 +1130,5 @@ export class ProxyController {
       })
       .catch((e) => this.logger.warn(`Failed to record Manifest-blocked request: ${e}`));
     void trackPendingWork(recorded);
-  }
-
-  private trackFirstProxyRequest(tenantId: string): void {
-    const now = Date.now();
-    if (this.seenTenants.has(tenantId)) return;
-    this.evictExpiredTenants(now);
-    if (this.seenTenants.size >= MAX_SEEN_TENANTS) {
-      const oldest = this.seenTenants.keys().next().value as string;
-      this.seenTenants.delete(oldest);
-    }
-    this.seenTenants.set(tenantId, now);
-  }
-
-  private evictExpiredTenants(now: number): void {
-    for (const [key, timestamp] of this.seenTenants) {
-      if (now - timestamp > SEEN_TENANT_TTL_MS) {
-        this.seenTenants.delete(key);
-      } else {
-        break;
-      }
-    }
   }
 }

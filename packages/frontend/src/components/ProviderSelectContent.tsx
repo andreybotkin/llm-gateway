@@ -1,16 +1,10 @@
-import { createEffect, createMemo, createSignal, onMount, Show, type Component } from 'solid-js';
+import { createEffect, createMemo, createSignal, Show, type Component } from 'solid-js';
 import { normalizeProviderName } from 'manifest-shared';
 import { PROVIDERS, type ProviderDef } from '../services/providers.js';
-import {
-  connectProvider,
-  disconnectProvider,
-  type AuthType,
-  type CustomProviderData,
-  type RoutingProvider,
-} from '../services/api.js';
-import { toast } from '../services/toast-store.js';
+import { getProvider } from '../services/provider-utils.js';
+import { unlistedProviderDef } from '../services/provider-catalog-store.js';
+import { type AuthType, type CustomProviderData, type RoutingProvider } from '../services/api.js';
 import type { CustomProviderPrefill, ProviderDeepLink } from '../services/routing-params.js';
-import { checkIsSelfHosted } from '../services/setup-status.js';
 import CustomProviderForm from './CustomProviderForm.js';
 import CopilotDeviceLogin from './CopilotDeviceLogin.js';
 import LocalServerDetailView from './LocalServerDetailView.js';
@@ -22,23 +16,21 @@ export interface ProviderSelectContentProps {
   customProviders?: CustomProviderData[];
   customProviderPrefill?: CustomProviderPrefill | null;
   providerDeepLink?: ProviderDeepLink | null;
-  initialTab?: AuthType;
   onUpdate: () => void | Promise<void>;
   onPollProviders?: () => void | Promise<void>;
-  onClose?: () => void;
-  showHeader?: boolean;
-  showFooter?: boolean;
+  onClose: () => void;
 }
 
-const noop = () => {};
-
 const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => {
-  const showHeader = () => props.showHeader !== false;
-  const showFooter = () => props.showFooter !== false;
-  const closeHandler = () => props.onClose ?? noop;
-
   const deepLink = props.providerDeepLink;
-  const deepLinkProv = deepLink ? PROVIDERS.find((p) => p.id === deepLink.providerId) : null;
+  // A saved connection stays manageable when the catalog no longer lists its provider.
+  const unlisted = (id: string) =>
+    !id.startsWith('custom:') && props.providers.some((p) => p.provider === id)
+      ? unlistedProviderDef(id)
+      : null;
+  const deepLinkProv = deepLink
+    ? (getProvider(deepLink.providerId) ?? unlisted(deepLink.providerId))
+    : null;
   const deepLinkLocalProvider =
     deepLink?.authType === 'local' && deepLinkProv?.defaultLocalPort ? deepLinkProv : null;
   // A `custom:<id>` deep link can't resolve to a standard PROVIDERS entry; it
@@ -47,17 +39,10 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
     ? deepLink.providerId.slice('custom:'.length)
     : null;
 
-  const [activeTab, setActiveTab] = createSignal<AuthType>(
-    deepLink?.authType ?? props.initialTab ?? 'subscription',
-  );
-  const [isSelfHosted, setIsSelfHosted] = createSignal(false);
-  onMount(async () => {
-    setIsSelfHosted(await checkIsSelfHosted());
-  });
   const [selectedProvider, setSelectedProvider] = createSignal<string | null>(
     deepLinkLocalProvider ? null : (deepLinkProv?.id ?? null),
   );
-  const [selectedAuthType, setSelectedAuthType] = createSignal<AuthType>(
+  const [selectedAuthType] = createSignal<AuthType>(
     deepLink?.authType ?? (deepLinkProv?.subscriptionOnly ? 'subscription' : 'api_key'),
   );
   const [showCustomForm, setShowCustomForm] = createSignal(!!props.customProviderPrefill);
@@ -90,11 +75,6 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
   const [keyInput, setKeyInput] = createSignal('');
   const [editing, setEditing] = createSignal(false);
   const [validationError, setValidationError] = createSignal<string | null>(null);
-  const [direction, setDirection] = createSignal<'forward' | 'back' | null>(null);
-  const [addKeyIntent, setAddKeyIntent] = createSignal(false);
-  const subscriptionProviders = () => PROVIDERS.filter((p) => p.supportsSubscription);
-  const apiKeyProviders = () => PROVIDERS.filter((p) => !p.subscriptionOnly && !p.localOnly);
-  const localProviders = () => PROVIDERS.filter((p) => p.localOnly);
 
   const getProviderByAuth = (provId: string, authType: AuthType) =>
     props.providers.find((p) => p.provider === provId && p.auth_type === authType);
@@ -107,35 +87,9 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
       .slice()
       .sort((a, b) => a.priority - b.priority);
 
-  const isConnected = (provId: string): boolean => {
-    const p = getProviderByAuth(provId, 'api_key');
-    return !!p && p.is_active && p.has_api_key;
-  };
-
-  const isSubscriptionConnected = (provId: string): boolean => {
-    const p = getProviderByAuth(provId, 'subscription');
-    return !!p && p.is_active;
-  };
-
   const isSubscriptionWithToken = (provId: string): boolean => {
     const p = getProviderByAuth(provId, 'subscription');
     return !!p && p.is_active && p.has_api_key;
-  };
-
-  const isNoKeyConnected = (provId: string): boolean => {
-    const p = getProviderByAuth(provId, 'api_key');
-    const provDef = PROVIDERS.find((pr) => pr.id === provId);
-    return !!p && p.is_active && !!provDef?.noKeyRequired;
-  };
-
-  // Local-tab connection check: Ollama / LM Studio rows carry
-  // `auth_type: 'local'` after the backfill migrations. Ignoring that would
-  // leave the Local tab's toggles permanently off even once the user
-  // connects the provider (its counterpart auth_type='api_key' row no
-  // longer exists).
-  const isLocalConnected = (provId: string): boolean => {
-    const p = getProviderByAuth(provId, 'local');
-    return !!p && p.is_active;
   };
 
   const resetToList = () => {
@@ -154,33 +108,19 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
     // When opened via deep-link (from a provider list page), there is no
     // "list view" to go back to. Close the modal instead.
     if (deepLink) {
-      closeHandler()();
+      props.onClose();
       return;
     }
-    setDirection('back');
     resetToList();
   };
 
   // Kept as an alias of goBack so callers that finish a flow (create /
   // delete / connect) don't have to know how back-nav works.
   const completeToList = () => {
-    setDirection('back');
     resetToList();
   };
 
-  const openDetail = (provId: string, authType: AuthType, addKey?: boolean) => {
-    setDirection('forward');
-    setAddKeyIntent(false);
-    setSelectedProvider(provId);
-    setSelectedAuthType(authType);
-    setKeyInput('');
-    setEditing(false);
-    setValidationError(null);
-    if (addKey) queueMicrotask(() => setAddKeyIntent(true));
-  };
-
   const openCustomForm = (prefill?: CustomProviderPrefill) => {
-    setDirection('forward');
     setTilePrefill(prefill ?? null);
     setShowCustomForm(true);
   };
@@ -191,18 +131,11 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
       (p) => p.defaultLocalPort && normalizeProviderName(p.name) === normalized,
     );
     if (localProv) {
-      setDirection('forward');
       setLocalServerProvider(localProv);
       setLocalServerEditData(cp);
       return;
     }
-    setDirection('forward');
     setEditingCustomProvider(cp);
-  };
-
-  const openLocalServer = (prov: ProviderDef) => {
-    setDirection('forward');
-    setLocalServerProvider(prov);
   };
 
   // Custom-provider deep link: open the custom editor for the matching id
@@ -222,60 +155,6 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
       }
     });
   }
-
-  const handleLocalToggle = async (providerKey: string) => {
-    // The Local tab's toggle-off action deactivates the tenant_providers row
-    // without touching the custom_providers row (for LM Studio): the user
-    // can flip it back on via the same tile, and the backend cleans up
-    // dangling tier overrides as part of disconnect.
-    setBusy(true);
-    try {
-      const result = await disconnectProvider(props.agentName, providerKey, 'local');
-      if (result?.notifications?.length) {
-        for (const msg of result.notifications) toast.error(msg);
-      }
-      toast.success('Provider disconnected');
-      props.onUpdate();
-    } catch {
-      // error toast from fetchMutate
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSubscriptionToggle = async (provId: string) => {
-    const provDef = PROVIDERS.find((p) => p.id === provId);
-    if (!provDef) return;
-
-    if (provDef.deviceLogin && !isSubscriptionConnected(provId)) {
-      openDetail(provId, 'subscription');
-      return;
-    }
-
-    const connected = isSubscriptionConnected(provId);
-
-    setBusy(true);
-    try {
-      if (connected) {
-        const result = await disconnectProvider(props.agentName, provId, 'subscription');
-        if (result?.notifications?.length) {
-          for (const msg of result.notifications) toast.error(msg);
-        }
-        toast.success(`${provDef.name} subscription disconnected`);
-      } else {
-        await connectProvider(props.agentName, {
-          provider: provId,
-          authType: 'subscription',
-        });
-        toast.success(`${provDef.name} subscription connected`);
-      }
-      props.onUpdate();
-    } catch {
-      // error toast from fetchMutate
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <>
@@ -333,7 +212,7 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
           selectedProvider() !== null &&
           !showCustomForm() &&
           !editingCustomProvider() &&
-          PROVIDERS.find((p) => p.id === selectedProvider())?.deviceLogin
+          getProvider(selectedProvider())?.deviceLogin
         }
       >
         <div class="provider-modal__view provider-modal__view--from-right">
@@ -361,7 +240,7 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
           selectedProvider() !== null &&
           !showCustomForm() &&
           !editingCustomProvider() &&
-          !PROVIDERS.find((p) => p.id === selectedProvider())?.deviceLogin
+          !getProvider(selectedProvider())?.deviceLogin
         }
       >
         <div class="provider-modal__view provider-modal__view--from-right">
@@ -381,8 +260,7 @@ const ProviderSelectContent: Component<ProviderSelectContentProps> = (props) => 
             onBack={goBack}
             onUpdate={props.onUpdate}
             onPollProviders={props.onPollProviders}
-            onClose={closeHandler()}
-            initialAddKey={addKeyIntent()}
+            onClose={props.onClose}
           />
         </div>
       </Show>

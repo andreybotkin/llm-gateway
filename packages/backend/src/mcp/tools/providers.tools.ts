@@ -16,6 +16,7 @@ import {
   CLOUD_LOCAL_PROVIDER_MESSAGE,
   isProviderAvailableForDeployment,
 } from '../../common/utils/provider-availability';
+import { displayRegion } from '../../common/utils/compatible-endpoint';
 import { McpOperator, MCP_WRITE_SCOPE } from '../mcp-auth';
 import { McpToolDeps } from '../tool-deps';
 import { ok, result } from '../tool-result';
@@ -46,7 +47,7 @@ const connectionParam = () => z.string().min(1).optional().describe(CONNECTION_D
  * row (entered by hand) and never fills the connection's discovery cache, so
  * its count comes from there instead of reading as an empty catalog.
  */
-async function modelCounter(
+export async function modelCounter(
   deps: McpToolDeps,
   tenantId: string,
 ): Promise<(p: { provider: string; cached_models?: unknown[] | null }) => number> {
@@ -57,6 +58,14 @@ async function modelCounter(
     ]),
   );
   return (p) => custom.get(p.provider) ?? p.cached_models?.length ?? 0;
+}
+
+/** Providers this gateway has no code for, connected with a key as the model catalog says. */
+function catalogOnlyProviders(deps: McpToolDeps) {
+  return deps.providerCatalog
+    .list()
+    .providers.filter((p) => p.connections.some((c) => c.connect === 'compatible'))
+    .map((p) => ({ id: p.id, displayName: p.name, authTypes: ['api_key'] }));
 }
 
 export function registerProviderTools(
@@ -82,7 +91,7 @@ export function registerProviderTools(
               provider: p.provider,
               auth_type: p.auth_type,
               label: p.label,
-              region: p.region,
+              region: displayRegion(p.region),
               is_active: p.is_active,
               key_prefix: p.key_prefix,
               cached_model_count: modelCount(p),
@@ -120,7 +129,7 @@ export function registerProviderTools(
             ...(p.requiresApiKey ? ['api_key'] : []),
             ...(SUPPORTED_SUBSCRIPTION_PROVIDER_IDS.includes(p.id) ? ['subscription'] : []),
           ],
-        })),
+        })).concat(catalogOnlyProviders(deps)),
       }),
   );
 
@@ -184,7 +193,8 @@ export function registerProviderTools(
           const known =
             SHARED_PROVIDER_BY_ID_OR_ALIAS.get(normalized) ??
             SHARED_PROVIDER_BY_ID_OR_ALIAS.get(normalizeProviderName(normalized));
-          if (!known) throw new Error(`Unknown provider: ${provider}`);
+          const id = known?.id ?? catalogOnlyProviders(deps).find((p) => p.id === normalized)?.id;
+          if (!id) throw new Error(`Unknown provider: ${provider}`);
           if (!isProviderAvailableForDeployment(provider)) {
             throw new Error(CLOUD_LOCAL_PROVIDER_MESSAGE);
           }
@@ -193,7 +203,7 @@ export function registerProviderTools(
             resolved.tenant_id,
             // Persist the canonical id, not the alias the caller typed, or every
             // later lookup (refresh/disable) fails to find the connection.
-            known.id,
+            id,
             api_key,
             auth_type,
             region,

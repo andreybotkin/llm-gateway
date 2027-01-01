@@ -67,7 +67,8 @@ describe('resolveForwardEndpoint', () => {
       model: 'minimax/abab',
       providerRegion: 'cn',
     });
-    expect(out.customEndpoint).toBeDefined();
+    expect(out.customEndpoint?.baseUrl).toBe('https://api.minimaxi.com/anthropic/v1');
+    expect(out.customEndpoint?.format).toBe('anthropic');
     expect(out.forwardModel).toBe('abab');
   });
 
@@ -89,7 +90,8 @@ describe('resolveForwardEndpoint', () => {
       providerRegion: 'cn',
     });
     expect(out.forwardModel).toBe('glm-4.6');
-    expect(out.customEndpoint).toBeDefined();
+    expect(out.customEndpoint?.baseUrl).toBe('https://open.bigmodel.cn/api/coding/paas/v4');
+    expect(out.customEndpoint?.format).toBe('openai');
   });
 
   it('strips the zai/ prefix variant', () => {
@@ -104,37 +106,20 @@ describe('resolveForwardEndpoint', () => {
     expect(out.customEndpoint).toBeUndefined();
   });
 
-  it('builds the Xiaomi Token Plan region endpoint and strips the xiaomi/ prefix', () => {
+  it.each([
+    ['xiaomi', 'ams'],
+    ['mimo', 'sgp'],
+    ['xiaomi-mimo', 'cn'],
+  ])('builds the Xiaomi Token Plan endpoint and strips the %s/ prefix (%s)', (provider, region) => {
     const out = resolveForwardEndpoint({
-      provider: 'xiaomi',
+      provider,
       authType: 'subscription',
-      model: 'xiaomi/mimo-v2.5-pro',
-      providerRegion: 'ams',
+      model: `${provider}/mimo-v2.5-pro`,
+      providerRegion: region,
     });
     expect(out.forwardModel).toBe('mimo-v2.5-pro');
-    expect(out.customEndpoint?.baseUrl).toBe('https://token-plan-ams.xiaomimimo.com');
-  });
-
-  it('builds the Xiaomi Token Plan endpoint for provider aliases', () => {
-    const out = resolveForwardEndpoint({
-      provider: 'mimo',
-      authType: 'subscription',
-      model: 'mimo/mimo-v2.5-pro',
-      providerRegion: 'sgp',
-    });
-    expect(out.forwardModel).toBe('mimo-v2.5-pro');
-    expect(out.customEndpoint?.baseUrl).toBe('https://token-plan-sgp.xiaomimimo.com');
-  });
-
-  it('strips the xiaomi-mimo/ model prefix variant', () => {
-    const out = resolveForwardEndpoint({
-      provider: 'xiaomi-mimo',
-      authType: 'subscription',
-      model: 'xiaomi-mimo/mimo-v2.5-pro',
-      providerRegion: 'cn',
-    });
-    expect(out.forwardModel).toBe('mimo-v2.5-pro');
-    expect(out.customEndpoint?.baseUrl).toBe('https://token-plan-cn.xiaomimimo.com');
+    expect(out.customEndpoint?.baseUrl).toBe(`https://token-plan-${region}.xiaomimimo.com`);
+    expect(out.customEndpoint?.format).toBe('openai');
   });
 
   it('sets no Xiaomi override for an unknown persisted region', () => {
@@ -332,5 +317,31 @@ describe('resolveForwardEndpoint', () => {
       customProvider: null,
     });
     expect(out.customEndpoint).toBeUndefined();
+  });
+
+  it('reaches a provider without gateway code at the address saved on its connection', () => {
+    const request = { provider: 'acme', authType: 'api_key', model: 'zai/glm-4.5' };
+    const openai = resolveForwardEndpoint({
+      ...request,
+      providerRegion: 'openai:https://api.acme.ai/v1',
+    });
+    expect(openai.forwardModel).toBe('zai/glm-4.5');
+    expect(openai.customEndpoint).toMatchObject({
+      baseUrl: 'https://api.acme.ai',
+      format: 'openai',
+      requiresSsrfRevalidation: true,
+    });
+    const anthropic = resolveForwardEndpoint({
+      ...request,
+      providerRegion: 'anthropic:https://api.acme.ai',
+    });
+    expect(anthropic.customEndpoint?.format).toBe('anthropic');
+    // Once a release has code for it, that code decides.
+    const builtIn = resolveForwardEndpoint({
+      ...request,
+      provider: 'openai',
+      providerRegion: 'openai:https://api.acme.ai/v1',
+    });
+    expect(builtIn.customEndpoint).toBeUndefined();
   });
 });

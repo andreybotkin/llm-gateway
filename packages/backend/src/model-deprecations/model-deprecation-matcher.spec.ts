@@ -1,6 +1,6 @@
 import { catalogFixture } from './catalog-fixture.spec';
 import { parseModelDeprecationCatalog } from './model-deprecation-catalog.parser';
-import { matchCatalogModel, modelIdCandidates } from './model-deprecation-matcher';
+import { matchCatalogModel } from './model-deprecation-matcher';
 
 const catalog = parseModelDeprecationCatalog(catalogFixture());
 const match = (provider: string, model: string) => matchCatalogModel(catalog, provider, model);
@@ -76,27 +76,12 @@ describe('matchCatalogModel', () => {
       'redirected',
     );
   });
-});
 
-describe('modelIdCandidates', () => {
-  it('lists the exact id first', () => {
-    expect(modelIdCandidates('openai', 'GPT-4o')).toEqual(['gpt-4o']);
-    expect(modelIdCandidates('openai', 'gpt-4o-subscription')).toEqual([
-      'gpt-4o-subscription',
-      'gpt-4o',
-    ]);
-  });
-
-  it('adds variant-free ids for OpenRouter only', () => {
-    expect(modelIdCandidates('openrouter', 'qwen/qwen3-coder:free')).toEqual([
-      'qwen/qwen3-coder:free',
-      'qwen/qwen3-coder',
-    ]);
-    expect(modelIdCandidates('ollama', 'llama3:8b')).toEqual(['llama3:8b']);
-  });
-
-  it('drops empty candidates', () => {
-    expect(modelIdCandidates('openai', ' ')).toEqual([]);
-    expect(modelIdCandidates('openai', '-subscription')).toEqual(['-subscription']);
+  it('matches a provider the registry does not have by its own id', () => {
+    const doc = catalogFixture();
+    doc.providers.push({ slug: 'acme-ai', name: 'Acme AI', aliases: ['acme'] });
+    doc.models.push({ provider: 'acme-ai', model: 'acme-1', outcome: 'fails' });
+    const found = matchCatalogModel(parseModelDeprecationCatalog(doc), 'acme', 'acme-1');
+    expect(found?.provider.slug).toBe('acme-ai');
   });
 });

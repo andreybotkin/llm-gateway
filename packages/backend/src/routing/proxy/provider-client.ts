@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
+import { PROVIDER_BY_ID_OR_ALIAS } from '../../common/constants/providers';
 import { OPENAI_RESPONSES_ONLY_RE, stripVendorPrefix } from '../../common/constants/openai-models';
 import { XAI_RESPONSES_ONLY_RE } from '../../common/constants/xai-models';
 import {
@@ -30,13 +31,13 @@ import {
   toResponsesRequest,
   sanitizeOpenAiBody,
   acceptsChatReasoningEffort,
+  isMaxCompletionTokensModelName,
   collectChatGptSseResponse as chatGptSseCollector,
   convertChatGptResponse as chatGptResponseConverter,
   createChatGptStreamTransformer as chatGptStreamTransformerFactory,
   convertGoogleResponse as googleResponseConverter,
   convertGoogleStreamChunk as googleStreamChunkConverter,
   convertAnthropicResponse as anthropicResponseConverter,
-  convertAnthropicStreamChunk as anthropicStreamChunkConverter,
   createAnthropicTransformer,
   createReasoningContentStreamTransformer as reasoningContentStreamTransformer,
 } from './provider-client-converters';
@@ -48,6 +49,7 @@ import {
 } from './proxy-types';
 import { CodexSessionAffinity } from './codex-session-affinity';
 import { ModelsDevReasoningCatalog } from './reasoning-model-catalog';
+import { ReasoningEffortSupport } from './reasoning-effort-support';
 import { isConfigurableModelParameter } from './modelparams-capabilities';
 import { toNativeResponsesRequest } from './responses-adapter';
 import { responsesToolNames, ResponsesToolNames } from './responses-tools';
@@ -367,6 +369,8 @@ export class ProviderClient {
     codexAffinity?: CodexSessionAffinity,
     @Optional()
     private readonly reasoningCatalog?: ModelsDevReasoningCatalog,
+    @Optional()
+    private readonly effortSupport?: ReasoningEffortSupport,
   ) {
     this.codexAffinity = codexAffinity ?? new CodexSessionAffinity();
   }
@@ -444,6 +448,10 @@ export class ProviderClient {
           opts.apiMode === 'responses' ? responsesToolNames(body.tools) : undefined,
       };
     }
+    const acceptedReasoningEfforts =
+      endpoint.format === 'openai'
+        ? await this.effortSupport?.acceptedEfforts(provider, authType, model)
+        : undefined;
     const { url, headers, requestBody } = this.buildRequest({
       endpoint,
       endpointKey,
@@ -462,8 +470,8 @@ export class ProviderClient {
       thinkingRouteContext: opts.thinkingRouteContext,
       clientAnthropicBeta: opts.clientAnthropicBeta,
       providerResource: opts.providerResource,
-      sessionKey: opts.sessionKey,
       providerCacheKey: opts.providerCacheKey,
+      acceptedReasoningEfforts,
     });
 
     // The Codex backend only serves prompt-cache hits with session affinity
@@ -592,7 +600,7 @@ export class ProviderClient {
   ): Promise<{ endpoint: ProviderEndpoint; endpointKey: string }> {
     // Runtime Chat Completions rejects function tools next to reasoning on GPT
     // profiles, so those chat requests go to Runtime Responses instead
-    // (mnfst/llm-gateway#3107). `BEDROCK_RUNTIME_CHAT_VIA_RESPONSES=false` turns it off.
+    // (mnfst/manifest#3107). `BEDROCK_RUNTIME_CHAT_VIA_RESPONSES=false` turns it off.
     const viaResponses =
       isBedrockProvider(provider) &&
       (apiMode === undefined || apiMode === 'chat_completions') &&
@@ -601,7 +609,7 @@ export class ProviderClient {
     if (customEndpoint) {
       if (
         apiMode === 'responses' &&
-        provider.startsWith('custom:') &&
+        !PROVIDER_BY_ID_OR_ALIAS.has(provider.toLowerCase()) &&
         customEndpoint.format === 'openai'
       ) {
         const route = hostedToolRoute(body);
@@ -775,8 +783,8 @@ export class ProviderClient {
     thinkingRouteContext?: ForwardOptions['thinkingRouteContext'];
     clientAnthropicBeta?: ForwardOptions['clientAnthropicBeta'];
     providerResource?: string;
-    sessionKey?: string;
     providerCacheKey?: string;
+    acceptedReasoningEfforts?: readonly string[];
   }): BuiltProviderRequest {
     const { endpoint, endpointKey, bareModel, apiKey, authType, body, chatBody, stream } = ctx;
     // Native matching targets read `body` directly. Cross-protocol targets
@@ -967,7 +975,7 @@ export class ProviderClient {
       // Force upstream streaming for copilot-responses so the SSE collector in
       // handleNonStreamResponse stays the single source of truth. Without this,
       // an explicit `stream: false` from the caller could hand us a plain JSON
-      // body that our SSE parser would silently drop (mnfst/llm-gateway#1849).
+      // body that our SSE parser would silently drop (mnfst/manifest#1849).
       if (endpointKey === 'copilot-responses') {
         requestBody.stream = true;
       }
@@ -984,18 +992,26 @@ export class ProviderClient {
       : null;
     const isBedrockRuntimeGpt = runtimeCapabilities?.chatTokenParameter === 'max_completion_tokens';
     // GPT models on Bedrock Runtime reject `max_tokens`, and reject function
-    // tools next to their default reasoning effort (mnfst/llm-gateway#3065).
+    // tools next to their default reasoning effort (mnfst/manifest#3065).
     // They also get `null` instead of an empty string on assistant tool-call
-    // turns (mnfst/llm-gateway#3213).
+    // turns (mnfst/manifest#3213).
     // Other Bedrock Runtime models keep only the efforts their catalog entry lists.
     const bedrockAcceptsEffort = (effort: unknown) =>
       isBedrockProvider(ctx.provider) && bedrockRuntimeAcceptsChatEffort(ctx.model, effort);
+    // A custom provider is the user's own endpoint, so only the model's name says
+    // which cap it takes. o-series and GPT-5+ deployments (Azure AI Foundry, for
+    // example) reject `max_tokens`; other names keep the legacy field, the only
+    // one older local servers read.
+    const isCustomOpenAiModel =
+      ctx.provider.toLowerCase().startsWith('custom:') &&
+      isMaxCompletionTokensModelName(bareModel.slice(bareModel.lastIndexOf('/') + 1));
     const sanitized = sanitizeOpenAiBody(requestSource, endpointKey, ctx.model, {
-      requireMaxCompletionTokens: isBedrockRuntimeGpt,
+      requireMaxCompletionTokens: isBedrockRuntimeGpt || isCustomOpenAiModel,
       forwardReasoningEffort: isBedrockRuntimeGpt,
       dropReasoningNone: runtimeCapabilities?.rejectsReasoningNone === true,
       nullEmptyToolCallContent: isBedrockRuntimeGpt,
       keepReasoningEffort: isMinimax || bedrockAcceptsEffort(requestSource.reasoning_effort),
+      acceptedReasoningEfforts: ctx.acceptedReasoningEfforts,
     });
     // The translated Chat body no longer carries the native Messages output_config.
     // Restore its effort only where the Chat API implements `reasoning_effort`.
@@ -1007,6 +1023,7 @@ export class ProviderClient {
       typeof body.output_config.effort === 'string' &&
       (isMinimax ||
         acceptsChatReasoningEffort(endpointKey) ||
+        ctx.acceptedReasoningEfforts?.includes(body.output_config.effort) ||
         bedrockAcceptsEffort(body.output_config.effort))
     ) {
       sanitized.reasoning_effort ??= body.output_config.effort;
@@ -1041,7 +1058,8 @@ export class ProviderClient {
     if (endpointKey === 'fireworks') {
       applyHashedPromptCacheKey(requestBody, ctx.providerCacheKey);
     }
-    if (endpointKey === 'qwen' || endpointKey === 'qwen-subscription') {
+    // By provider: a stored region arrives as a `custom` endpoint override.
+    if (resolveEndpointKey(ctx.provider) === 'qwen') {
       injectOpenAiMessageCacheControl(requestBody);
     }
     if (endpointKey === 'openrouter') {
@@ -1131,7 +1149,6 @@ export class ProviderClient {
   readonly convertGoogleResponse = googleResponseConverter;
   readonly convertGoogleStreamChunk = googleStreamChunkConverter;
   readonly convertAnthropicResponse = anthropicResponseConverter;
-  readonly convertAnthropicStreamChunk = anthropicStreamChunkConverter;
   readonly createAnthropicStreamTransformer = createAnthropicTransformer;
   readonly createReasoningContentStreamTransformer = reasoningContentStreamTransformer;
   readonly collectChatGptSseResponse = chatGptSseCollector;

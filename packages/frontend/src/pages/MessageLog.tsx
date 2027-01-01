@@ -17,6 +17,7 @@ import Pagination from '../components/Pagination.jsx';
 import Select from '../components/Select.jsx';
 import MultiSelect, { type MultiSelectOption } from '../components/MultiSelect.jsx';
 import { getProviders as getProviderConnections } from '../services/api/providers.js';
+import { createSafeResource } from '../services/safe-resource.js';
 import {
   DETAILED_COLUMNS,
   type MessageColumnId,
@@ -39,7 +40,8 @@ import {
 import { createCursorPagination } from '../services/cursor-pagination.js';
 import { usePlanRangeLock } from '../services/plan-range-lock.js';
 import { getModelDisplayName, preloadModelDisplayNames } from '../services/model-display.js';
-import { PROVIDERS, SPECIFICITY_STAGES } from '../services/providers.js';
+import { SPECIFICITY_STAGES } from '../services/providers.js';
+import { getProvider } from '../services/provider-utils.js';
 import { providerIcon } from '../components/ProviderIcon.jsx';
 import { keyIcon } from '../services/key-icon.js';
 import { PLATFORM_FILTER_KEY, type TagFilters, type Tags } from 'manifest-shared';
@@ -66,8 +68,6 @@ interface MessagesData {
   next_cursor: string | null;
   total_count: number;
   total_count_exact?: boolean;
-  providers: string[];
-  provider_labels?: Record<string, string>;
 }
 
 interface HeaderTierFilterOption {
@@ -77,7 +77,6 @@ interface HeaderTierFilterOption {
 }
 
 interface MessageFilterOptionsData {
-  providers: string[];
   provider_labels?: Record<string, string>;
   header_tiers?: HeaderTierFilterOption[];
   /** Every model this tenant has used in range — the Model filter's options. */
@@ -185,7 +184,7 @@ const MessageLog: Component = () => {
       { defer: true },
     ),
   );
-  const [agentListRaw] = createResource(
+  const [agentListRaw] = createSafeResource(
     () => !params.agentName,
     async (isGlobal) => {
       if (!isGlobal) return [] as AgentFilterOption[];
@@ -344,7 +343,7 @@ const MessageLog: Component = () => {
     !!localStorage.getItem(`setup_completed_${params.agentName}`),
   );
 
-  const [routingStatus] = createResource(
+  const [routingStatus] = createSafeResource(
     () => params.agentName,
     (name) => getRoutingStatus(decodeURIComponent(name)),
   );
@@ -359,12 +358,13 @@ const MessageLog: Component = () => {
     return name;
   });
 
-  const [specificityAssignments] = createResource(
+  const [specificityAssignments] = createSafeResource(
     () => ({ agentName: tierMetadataAgentName() }),
     ({ agentName }) => (agentName ? getSpecificityAssignments(agentName) : Promise.resolve([])),
   );
 
-  const hasProviders = () => routingStatus()?.enabled === true;
+  // When the status is unknown, don't tell the user to connect a provider.
+  const hasProviders = () => !!routingStatus.error || routingStatus()?.enabled === true;
 
   const pager = createCursorPagination(50);
 
@@ -463,7 +463,7 @@ const MessageLog: Component = () => {
     () => tagFilterState().error,
     () => JSON.stringify(messageFilters()),
   );
-  const [data, { refetch }] = createResource(
+  const [data, { refetch }] = createSafeResource(
     ...guard.args(
       () => ({
         filters: messageFilters(),
@@ -486,7 +486,7 @@ const MessageLog: Component = () => {
   );
 
   const countQueryKey = () => JSON.stringify(messageFilters());
-  const [messageCount] = createResource(
+  const [messageCount] = createSafeResource(
     ...guard.args(
       () => ({ key: countQueryKey(), _ping: analyticsPing() }),
       async (source: { key: string }) => ({
@@ -511,7 +511,7 @@ const MessageLog: Component = () => {
   });
   const messageQueryChanging = () => data.loading && loadedMessageQueryKey() !== messageQueryKey();
 
-  const [messageFilterOptions] = createResource(
+  const [messageFilterOptions] = createSafeResource(
     ...guard.args(
       () => ({
         agentName: params.agentName || agentFilter(),
@@ -569,10 +569,6 @@ const MessageLog: Component = () => {
     const available = messageFilterOptions()?.models ?? [];
     const merged = [...new Set([...available, ...modelsFilter()])].sort();
     return merged.map((model) => ({ value: model, label: getModelDisplayName(model) }));
-  });
-
-  const displayedItems = createMemo<MessageRow[]>(() => {
-    return data()?.items ?? [];
   });
 
   createEffect(
@@ -666,7 +662,7 @@ const MessageLog: Component = () => {
   /** Resolve provider ID to display name */
   const providerDisplayName = (id: string): string => {
     if (id === 'manifest') return 'Manifest';
-    const prov = PROVIDERS.find((p) => p.id === id);
+    const prov = getProvider(id);
     if (prov) return prov.name;
     // Custom providers arrive as `custom:<uuid>` — the backend ships a label
     // map alongside the provider list so the dropdown can show their names.
@@ -788,15 +784,6 @@ const MessageLog: Component = () => {
     { label: 'Transport', value: 'transport' },
   ];
 
-  // Jump to a linked message (the Autofix sibling of an expanded row).
-  const scrollToMessage = (id: string) => {
-    const el = document.getElementById(`msg-${id}`);
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.add('msg-highlight');
-    setTimeout(() => el.classList.remove('msg-highlight'), 2000);
-  };
-
   // Drawer state. `?request=<id>` deep-links a request into the side panel
   // (the Recent Requests lists navigate here instead of expanding inline).
   const [selectedMessageId, setSelectedMessageId] = createSignal<string | null>(
@@ -806,10 +793,6 @@ const MessageLog: Component = () => {
   const closeDrawer = () => {
     setSelectedMessageId(null);
     if (searchParams.request) setSearchParams({ request: undefined });
-  };
-  const handleOpenMessageInDrawer = (id: string) => {
-    closeDrawer();
-    setTimeout(() => openDrawer(id), 100);
   };
 
   // Close drawer when clicking outside the table (not on a message row)
@@ -1136,12 +1119,11 @@ const MessageLog: Component = () => {
               </div>
               <div class="data-table-scroll">
                 <MessageTable
-                  items={displayedItems()}
+                  items={data()?.items ?? []}
                   columns={columns()}
                   agentName={params.agentName}
                   customProviderName={() => undefined}
                   agentPlatformLookup={(name) => agentPlatformMap().get(name)}
-                  onOpenMessage={scrollToMessage}
                   onRowSelect={openDrawer}
                   selectedRowId={selectedMessageId()}
                   rowIdPrefix="msg-"
@@ -1179,11 +1161,7 @@ const MessageLog: Component = () => {
         </Show>
       </Show>
 
-      <RequestDrawer
-        messageId={selectedMessageId()}
-        onClose={closeDrawer}
-        onOpenMessage={handleOpenMessageInDrawer}
-      />
+      <RequestDrawer messageId={selectedMessageId()} onClose={closeDrawer} />
     </div>
   );
 };

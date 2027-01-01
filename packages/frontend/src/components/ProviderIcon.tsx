@@ -1,8 +1,11 @@
 import type { JSX } from 'solid-js';
 import { SHARED_PROVIDER_BY_ID_OR_ALIAS, normalizeProviderName } from 'manifest-shared';
+import { catalogLogo } from '../services/provider-catalog-store.js';
+import CatalogLogo from './CatalogLogo.jsx';
 
 /**
- * Returns a branded icon for a given provider ID, or null if no icon exists.
+ * Returns a branded icon for a given provider ID, else its logo in Manifest's
+ * catalog, or null if neither exists.
  * Inline SVGs use a 0 0 24 24 viewBox.
  */
 export function providerIcon(id: string, size: number = 20): JSX.Element | null {
@@ -712,8 +715,10 @@ export function providerIcon(id: string, size: number = 20): JSX.Element | null 
         </>
       );
 
-    default:
-      return null;
+    default: {
+      const logo = catalogLogo(id);
+      return logo ? <CatalogLogo src={logo} size={size} /> : null;
+    }
   }
 }
 
@@ -722,38 +727,27 @@ const CUSTOM_PROVIDER_LOGOS: Record<string, string> = {
   'azure openai': '/icons/azure.svg',
   'microsoft azure': '/icons/azure.svg',
   byteplus: '/icons/byteplus.svg',
-  modelark: '/icons/byteplus.svg',
   cerebras: '/icons/cerebras.svg',
   'cloudflare workers ai': '/icons/workersai.svg',
   cohere: '/icons/cohere.svg',
   'command code': '/icons/commandcode.svg',
-  commandcode: '/icons/commandcode.svg',
   gemini: '/icons/gemini.svg',
   'google gemini': '/icons/gemini.svg',
   'github models': '/icons/github.svg',
   groq: '/icons/groq.svg',
   fireworks: '/icons/fireworks.svg',
-  'fireworks ai': '/icons/fireworks.svg',
-  fireworksai: '/icons/fireworks.svg',
   'hugging face': '/icons/huggingface.svg',
-  huggingface: '/icons/huggingface.svg',
   'kilo code': '/icons/kilocode.svg',
-  kilocode: '/icons/kilocode.svg',
-  mistral: '/icons/providers/mistral.svg',
   'mistral ai': '/icons/providers/mistral.svg',
   nvidia: '/icons/nvidia.svg',
   'nvidia nim': '/icons/nvidia.svg',
-  ollama: '/icons/ollama.svg',
   'ollama cloud': '/icons/ollama.svg',
   openrouter: '/icons/openrouter.svg',
   pioneer: '/icons/pioneer.svg',
-  'pioneer ai': '/icons/pioneer.svg',
   qwen: '/icons/qwen.svg',
   vertex: '/icons/vertex.svg',
-  'vertex ai': '/icons/vertex.svg',
   'google vertex ai': '/icons/vertex.svg',
   siliconflow: '/icons/siliconflow.svg',
-  'z ai': '/icons/zai.svg',
   'z ai (zhipu ai)': '/icons/zai.svg',
   zhipu: '/icons/zai.svg',
 };
@@ -787,8 +781,6 @@ const MODEL_NAME_TO_PROVIDER: [RegExp, string][] = [
   [/^mistral/i, 'mistral ai'],
   [/^nvidia\//i, 'nvidia'],
   [/^qwen\//i, 'qwen'],
-  [/^stepfun\//i, 'stepfun'],
-  [/^corethink/i, 'corethink'],
 ];
 
 /**
@@ -799,11 +791,7 @@ function resolveCustomLogo(name: string, baseUrl?: string, modelName?: string): 
   // Priority 1: infer provider from model name prefix
   if (modelName) {
     for (const [pattern, key] of MODEL_NAME_TO_PROVIDER) {
-      if (pattern.test(modelName)) {
-        const logo = CUSTOM_PROVIDER_LOGOS[key];
-        if (logo) return logo;
-        break; // matched but no logo for this provider, fall through
-      }
+      if (pattern.test(modelName)) return CUSTOM_PROVIDER_LOGOS[key] ?? null;
     }
   }
   // Priority 2: provider name

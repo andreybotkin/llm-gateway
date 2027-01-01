@@ -1,9 +1,8 @@
 /**
  * Whether new accounts may be created on this install (discussion #2715).
  *
- * `SIGNUPS_ENABLED=true` keeps registration open and `SIGNUPS_ENABLED=false`
- * closes it. Unset, it follows the deployment mode: open on Manifest Cloud,
- * closed on self-hosted, where an instance reachable from the network would
+ * Registration is closed unless `SIGNUPS_ENABLED=true`, on Manifest Cloud and
+ * on self-hosted installs alike: an instance reachable from the network would
  * otherwise let anyone register. The first account is always allowed, so the
  * setup wizard still creates the admin on a fresh install.
  *
@@ -12,22 +11,24 @@
  * report the same answer to the dashboard.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isSelfHosted } from '../common/utils/detect-self-hosted';
 
 const TRUTHY = new Set(['true', '1', 'yes', 'on']);
-const FALSEY = new Set(['false', '0', 'no', 'off']);
+
+export const SELF_HOSTING_GUIDE_URL = 'https://manifest.build/docs/self-hosted';
 
 export const SIGNUPS_DISABLED_MESSAGE =
   'Sign-ups are closed on this Manifest instance. Ask its administrator for access.';
 
-export function signupsEnabled(
-  env: NodeJS.ProcessEnv = process.env,
-  selfHosted: () => boolean = isSelfHosted,
-): boolean {
+export const CLOUD_SIGNUPS_DISABLED_MESSAGE = `Manifest Cloud doesn't accept new accounts. Run Manifest on your own server: ${SELF_HOSTING_GUIDE_URL}`;
+
+/** What a refused sign-up is told: Manifest Cloud has no administrator to ask. */
+export function signupsDisabledMessage(selfHosted: boolean): string {
+  return selfHosted ? SIGNUPS_DISABLED_MESSAGE : CLOUD_SIGNUPS_DISABLED_MESSAGE;
+}
+
+export function signupsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env['SIGNUPS_ENABLED']?.trim().toLowerCase();
-  if (raw && TRUTHY.has(raw)) return true;
-  if (raw && FALSEY.has(raw)) return false;
-  return !selfHosted();
+  return raw !== undefined && TRUTHY.has(raw);
 }
 
 /**
@@ -55,4 +56,26 @@ export async function canCreateUser(db: Queryable, enabled: boolean): Promise<bo
   if (enabled || demoSeederScope.getStore() === true) return true;
   const { rows } = await db.query('SELECT EXISTS (SELECT 1 FROM "user") AS "exists"');
   return rows[0]?.exists !== true;
+}
+
+export const UNDELIVERABLE_EMAIL_MESSAGE =
+  'This email address cannot receive mail. Sign up with an address you can open.';
+
+/** Names reserved for documentation and testing: no mailbox exists under them. */
+const RESERVED_DOMAINS = ['example.com', 'example.net', 'example.org'];
+const RESERVED_TLDS = ['example', 'invalid', 'test', 'localhost', 'local'];
+
+/**
+ * True when no verification email can ever reach the address: its domain is
+ * one of the names RFC 2606 and RFC 6761 reserve (`example.com`, `.invalid`,
+ * `.test`…). Scripts that probe the sign-up form use these, and each one costs
+ * a bounced email. An address without a domain is left to Better Auth's own
+ * format check.
+ */
+export function isUndeliverableEmail(email: string | null | undefined): boolean {
+  const address = (email ?? '').trim().toLowerCase();
+  const host = address.slice(address.lastIndexOf('@') + 1).replace(/\.$/, '');
+  if (!address.includes('@') || !host) return false;
+  if (RESERVED_TLDS.includes(host.slice(host.lastIndexOf('.') + 1))) return true;
+  return RESERVED_DOMAINS.some((reserved) => host === reserved || host.endsWith(`.${reserved}`));
 }

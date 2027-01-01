@@ -13,10 +13,18 @@ import {
   type ProviderModelFetchOptions,
 } from './provider-model-fetcher.service';
 import { ProviderModelRegistryService } from './provider-model-registry.service';
-import { DiscoveredModel, DEFAULT_CONTEXT_WINDOW } from './model-fetcher';
+import { DiscoveredModel, DEFAULT_CONTEXT_WINDOW, ownModelsFirst } from './model-fetcher';
 import { decryptWithAny, getDecryptionSecrets } from '../common/utils/crypto.util';
+import { connectionEndpoint } from '../common/utils/compatible-endpoint';
 import { computeQualityScore } from '../database/quality-score.util';
 import { PricingSyncService } from '../database/pricing-sync.service';
+import { ModelCatalogService } from '../model-catalog/model-catalog.service';
+import {
+  catalogAdditions,
+  catalogModelList,
+  withCatalogNames,
+} from '../model-catalog/catalog-model-additions';
+import { retiredFromPlan, stillServed } from '../model-catalog/catalog-connection';
 import {
   ModelsDevSyncService,
   type ModelsDevModelEntry,
@@ -86,6 +94,11 @@ function nonChatFilterKey(providerId: string, authType: AuthType): string {
   return normalizedProvider;
 }
 
+/** A list's model ids as one comparable value. */
+function modelIds(models: readonly DiscoveredModel[] | null): string {
+  return JSON.stringify((models ?? []).map((m) => m.id).sort());
+}
+
 /** 2-minute TTL for the per-agent discovered-model list, matching RoutingCacheService. */
 const MODELS_CACHE_TTL_MS = 120_000;
 
@@ -93,6 +106,8 @@ interface ModelsCacheEntry {
   tenantId: string;
   data: DiscoveredModel[];
   expiresAt: number;
+  /** The model catalog version the list was assembled with; a newer one makes it stale. */
+  catalogVersion: number | null;
 }
 
 interface DiscoverModelsOptions {
@@ -139,6 +154,9 @@ export class ModelDiscoveryService {
     @Optional()
     @Inject(ProviderParamSpecService)
     private readonly paramSpecs: ProviderParamSpecService | null = null,
+    @Optional()
+    @Inject(ModelCatalogService)
+    private readonly modelCatalog: ModelCatalogService | null = null,
   ) {}
 
   /**
@@ -157,9 +175,15 @@ export class ModelDiscoveryService {
     options: DiscoverModelsOptions = {},
   ): Promise<DiscoveredModel[]> {
     if (!isProviderAvailableForDeployment(provider.provider)) return [];
+    if (connectionEndpoint(provider.provider, provider.region)) {
+      const { provider: id, auth_type } = provider;
+      const entries = this.modelCatalog?.modelsFor(id, auth_type) ?? [];
+      return this.storeModels(provider, catalogModelList(entries, id, auth_type), options);
+    }
     let apiKey = '';
     let endpointOverride: string | undefined;
     const lowerProvider = provider.provider.toLowerCase();
+    const hasCachedModels = !!provider.cached_models?.length;
     if (provider.api_key_encrypted) {
       try {
         apiKey = decryptWithAny(provider.api_key_encrypted, getDecryptionSecrets()).plaintext;
@@ -202,7 +226,7 @@ export class ModelDiscoveryService {
         try {
           apiKey = await this.copilotTokenService.getCopilotToken(apiKey);
         } catch (error) {
-          if (options.requireFreshModels) throw error;
+          if (options.requireFreshModels || hasCachedModels) throw error;
           this.logger.warn(
             'Copilot token exchange failed for model discovery — falling back to known models',
           );
@@ -253,10 +277,8 @@ export class ModelDiscoveryService {
 
     const fetchOptions: ProviderModelFetchOptions = {
       ...(options.forceRefresh ? { forceRefresh: true } : {}),
-      // Bedrock keeps its last discovered CRIS profiles if the control plane fails.
-      ...(isBedrockProvider(provider.provider)
-        ? { previousModels: provider.cached_models ?? [] }
-        : {}),
+      // A failed call then throws, so it can't replace this list with a catalog guess.
+      ...(hasCachedModels ? { previousModels: provider.cached_models! } : {}),
     };
     const fetchProviderModels = () =>
       this.fetcher.fetch(
@@ -395,7 +417,16 @@ export class ModelDiscoveryService {
       (model) => carriesText(model.inputModalities) && carriesText(model.outputModalities),
     );
 
-    if (filtered.length === 0 && options.requireFreshModels) {
+    return this.storeModels(provider, filtered, options);
+  }
+
+  /** Save a connection's model list. An empty one never replaces a list it already has. */
+  private async storeModels(
+    provider: TenantProvider,
+    models: DiscoveredModel[],
+    options: DiscoverModelsOptions,
+  ): Promise<DiscoveredModel[]> {
+    if (models.length === 0 && options.requireFreshModels) {
       throw new Error('Discovery returned no usable models');
     }
 
@@ -403,22 +434,27 @@ export class ModelDiscoveryService {
       ? provider.cached_models.length
       : 0;
 
-    if (filtered.length === 0 && previousCachedCount > 0) {
+    if (models.length === 0 && previousCachedCount > 0) {
       this.logger.warn(
         `Discovery returned 0 models for ${provider.provider} (tenant ${provider.tenant_id}); kept ${previousCachedCount} cached models`,
       );
       return provider.cached_models ?? [];
     }
 
-    provider.cached_models = filtered;
+    provider.cached_models = models;
     provider.models_fetched_at = new Date().toISOString();
-    await this.providerRepo.save(provider);
+    // Only these columns: the credential may have been refreshed, or the
+    // connection disconnected, since this row was read.
+    await this.providerRepo.update(provider.id, {
+      cached_models: provider.cached_models,
+      models_fetched_at: provider.models_fetched_at,
+    });
     await this.invalidateProviderAccess(provider);
 
     this.logger.log(
-      `Discovered ${filtered.length} models for provider ${provider.provider} (tenant ${provider.tenant_id})`,
+      `Discovered ${models.length} models for provider ${provider.provider} (tenant ${provider.tenant_id})`,
     );
-    return filtered;
+    return models;
   }
 
   async discoverAllForAgent(tenantId: string, options: DiscoverModelsOptions = {}): Promise<void> {
@@ -442,6 +478,29 @@ export class ModelDiscoveryService {
           }),
         ),
     );
+  }
+
+  /** Read Ollama again, whose models are whatever was pulled. True when its list changed. */
+  async refreshLocalLists(tenantId: string): Promise<boolean> {
+    const connections = filterProvidersForDeployment(
+      await this.providerRepo.find({
+        where: { tenant_id: tenantId, is_active: true, auth_type: 'local' },
+      }),
+    ).filter((p) => !p.provider.startsWith('custom:'));
+    const changed = await Promise.all(
+      connections.map(async (p) => {
+        const before = modelIds(p.cached_models);
+        try {
+          const options = { forceRefresh: true, skipModelsDevRefresh: true };
+          return modelIds(await this.discoverModels(p, options)) !== before;
+        } catch (err) {
+          // Usually a server that is off: its list stays.
+          this.logger.debug(`${p.provider} not read: ${err}`);
+          return false;
+        }
+      }),
+    );
+    return changed.includes(true);
   }
 
   private async refreshModelsDevCache(): Promise<void> {
@@ -503,7 +562,8 @@ export class ModelDiscoveryService {
         ok: false,
         model_count: modelCount,
         last_fetched_at: previousFetchedAt ?? null,
-        error: 'Custom providers are managed manually — edit the provider to update its model list',
+        error:
+          'New models of a custom provider are added by themselves. Edit it to change its list.',
       };
     }
 
@@ -563,7 +623,8 @@ export class ModelDiscoveryService {
     if (!agentId) return this.fetchModelsForAgent(tenantId);
 
     const cached = this.modelsCache.get(agentId);
-    if (cached && cached.expiresAt > Date.now()) {
+    const catalogVersion = this.modelCatalog?.version() ?? null;
+    if (cached && cached.expiresAt > Date.now() && cached.catalogVersion === catalogVersion) {
       return cached.data;
     }
     if (cached) this.modelsCache.delete(agentId);
@@ -579,6 +640,7 @@ export class ModelDiscoveryService {
       tenantId,
       data: models,
       expiresAt: now + MODELS_CACHE_TTL_MS,
+      catalogVersion,
     });
     return models;
   }
@@ -630,13 +692,13 @@ export class ModelDiscoveryService {
 
     for (const p of providers) {
       if (p.provider.startsWith('custom:')) continue;
-      const rawCached = p.cached_models;
-      if (!Array.isArray(rawCached)) continue;
+      const rawCached = Array.isArray(p.cached_models) ? p.cached_models : [];
       const providerAuthType: AuthType = p.auth_type;
       const providerId = p.provider.toLowerCase();
       const filterKey = nonChatFilterKey(providerId, providerAuthType);
       const cached = filterNonChatModels(rawCached, filterKey);
-      for (const cachedModel of cached) {
+      const entries = this.modelCatalog?.modelsFor(p.provider, p.auth_type) ?? [];
+      for (const cachedModel of withCatalogNames(cached, entries)) {
         const m =
           providerAuthType === 'subscription'
             ? reconcileCachedSubscriptionContextWindow(cachedModel, p.provider)
@@ -648,8 +710,19 @@ export class ModelDiscoveryService {
         const dedupeKey = `${providerId}::${effectiveAuthType}::${m.id}`;
         if (!seen.has(dedupeKey)) {
           seen.set(dedupeKey, models.length);
-          models.push({ ...m, provider: p.provider, authType: effectiveAuthType });
+          models.push({
+            ...m,
+            provider: p.provider,
+            authType: effectiveAuthType,
+            ...(retiredFromPlan(entries, effectiveAuthType, m.id) && { retired: true as const }),
+          });
         }
+      }
+      for (const extra of filterNonChatModels(this.catalogAdditionsFor(p, cached), filterKey)) {
+        const dedupeKey = `${providerId}::${providerAuthType}::${extra.id}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.set(dedupeKey, models.length);
+        models.push(extra);
       }
     }
 
@@ -704,6 +777,41 @@ export class ModelDiscoveryService {
     return models;
   }
 
+  /**
+   * Models Manifest's catalog lists for this connection that its stored list
+   * lacks (see catalogAdditions). Read-time only: nothing is written back, so
+   * a catalog correction reaches every tenant on the next read.
+   */
+  private catalogAdditionsFor(
+    p: TenantProvider,
+    cached: readonly DiscoveredModel[],
+  ): DiscoveredModel[] {
+    if (!this.modelCatalog) return [];
+    const lower = p.provider.toLowerCase();
+    return catalogAdditions(this.modelCatalog.modelsFor(p.provider, p.auth_type), {
+      provider: p.provider,
+      authType: p.auth_type,
+      listedIds: cached.map((m) => m.id),
+      listedAt: p.models_fetched_at,
+      blocked: PROVIDER_BLOCKLIST[p.auth_type === 'subscription' ? `${lower}-subscription` : lower],
+    });
+  }
+
+  /**
+   * True when Manifest's catalog says the provider still serves this model on
+   * this kind of connection. A route keeps working on that word when the
+   * connection's list does not have the model: it may have come from the
+   * catalog, which stops offering a model as soon as it is deprecated.
+   */
+  catalogStillServes(provider: string, authType: AuthType, model: string): boolean {
+    const key = provider.toLowerCase();
+    if (PROVIDER_BLOCKLIST[authType === 'subscription' ? `${key}-subscription` : key]?.has(model)) {
+      return false;
+    }
+    const entries = this.modelCatalog?.modelsFor(provider, authType) ?? [];
+    return stillServed(entries, provider, authType, model);
+  }
+
   private async filterProvidersForAgent(
     providers: TenantProvider[],
     agentId?: string,
@@ -721,7 +829,7 @@ export class ModelDiscoveryService {
     agentId?: string,
   ): Promise<DiscoveredModel | undefined> {
     const all = await this.getModelsForAgent(tenantId, agentId);
-    const matches = all.filter((m) => m.id === modelName);
+    const matches = ownModelsFirst(all.filter((m) => m.id === modelName));
     // Provider-less lookups are legacy fallbacks. Once multiple providers can
     // expose the same model ID, only a single matching route is safe to infer.
     return matches.length === 1 ? matches[0] : undefined;
